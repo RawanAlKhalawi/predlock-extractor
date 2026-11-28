@@ -10,6 +10,7 @@ import com.github.javaparser.ast.expr.MemberValuePair;
 import com.github.javaparser.ast.expr.MethodCallExpr;
 import com.github.javaparser.ast.expr.NormalAnnotationExpr;
 import com.github.javaparser.ast.visitor.VoidVisitorAdapter;
+import com.github.javaparser.ast.type.ClassOrInterfaceType;
 import com.predlock.extractor.model.TransactionTemplate;
 import com.predlock.extractor.util.ParseUtils;
 import org.slf4j.Logger;
@@ -37,6 +38,11 @@ public class TransactionBoundaryExtractor {
 
     private static final Set<String> SPRING_BEAN_ANNOTS = Set.of(
             SERVICE_ANNOT, COMPONENT_ANNOT, "Repository", "Controller", "RestController"
+    );
+
+    private static final Set<String> REPO_SUPERINTERFACES = Set.of(
+        "JpaRepository", "CrudRepository", "PagingAndSortingRepository",
+        "Repository", "JpaSpecificationExecutor", "ReactiveCrudRepository"
     );
 
     /**
@@ -79,8 +85,32 @@ public class TransactionBoundaryExtractor {
 
             // Check if class is a Spring bean (@Service, @Component, etc.)
             boolean isSpringBean = cls.getAnnotations().stream()
-                    .anyMatch(a -> SPRING_BEAN_ANNOTS.contains(a.getNameAsString()));
+                .anyMatch(a -> SPRING_BEAN_ANNOTS.contains(a.getNameAsString()));
+
+            // Also accept concrete classes that have at least one method-level
+            // @Transactional without a stereotype annotation — covers services
+            // like MerasService that use @Transactional only at method level.
+            // Interfaces are excluded: they are contracts, not execution roots.
+            if (!isSpringBean && !cls.isInterface()) {
+                isSpringBean = cls.getMethods().stream()
+                    .anyMatch(m -> m.isAnnotationPresent(TRANSACTIONAL_ANNOT));
+            }
+
             if (!isSpringBean) {
+                return;
+            }
+
+            // Skip repository interfaces. Spring Data repos are not transaction roots:
+            // their @Transactional annotations either (a) join an outer service tx via
+            // REQUIRED propagation, in which case their SQL is composed via the
+            // call graph, or (b) describe propagation hints (NOT_SUPPORTED, readOnly)
+            // that are only meaningful when called from a service. Treating each
+            // repo method as its own transaction pollutes the template list with
+            // single-statement single-method "transactions" that swamp the real
+            // service-level transactions and prevent deadlock cycles from being
+            // constructed across multiple repo calls.
+            if (isRepositoryInterface(cls)) {
+                log.debug("Skipping repository interface {} as transaction root", cls.getNameAsString());
                 return;
             }
 
@@ -134,6 +164,18 @@ public class TransactionBoundaryExtractor {
                     isolation = isolation.substring(isolation.lastIndexOf('.') + 1);
                 }
 
+                // NOT_SUPPORTED and NEVER do not establish a transaction at runtime.
+                // SUPPORTS only joins an outer tx if one exists — for static analysis we
+                // conservatively skip it too (treating it as non-transactional from the
+                // service-method entry point), since the alternative is phantom transactions.
+                if ("NOT_SUPPORTED".equals(propagation)
+                    || "NEVER".equals(propagation)
+                    || "SUPPORTS".equals(propagation)) {
+                    log.debug("Skipping non-tx propagation {} on {}.{}",
+                        propagation, className, method.getNameAsString());
+                    continue;
+                }
+
                 // Collect all method calls inside this method body
                 // Adapted from SpringSentinel: m.findAll(MethodCallExpr.class)
                 List<String> calledMethods = new ArrayList<>();
@@ -173,6 +215,27 @@ public class TransactionBoundaryExtractor {
 
                 results.add(template);
             }
+        }
+
+        private boolean isRepositoryInterface(ClassOrInterfaceDeclaration cls) {
+            // Annotation-based: @Repository or @RepositoryRestResource on a class/interface
+            // that does not also carry @Service/@Component (which would make it a service-level bean).
+            boolean hasRepoAnnot = cls.getAnnotations().stream()
+                .map(AnnotationExpr::getNameAsString)
+                .anyMatch(n -> n.equals("Repository") || n.equals("RepositoryRestResource"));
+            boolean hasServiceAnnot = cls.getAnnotations().stream()
+                .map(AnnotationExpr::getNameAsString)
+                .anyMatch(n -> n.equals("Service") || n.equals("Component"));
+            if (hasRepoAnnot && !hasServiceAnnot) return true;
+
+            // Structural: extends/implements a Spring Data base interface
+            for (ClassOrInterfaceType ext : cls.getExtendedTypes()) {
+                if (REPO_SUPERINTERFACES.contains(ext.getNameAsString())) return true;
+            }
+            for (ClassOrInterfaceType impl : cls.getImplementedTypes()) {
+                if (REPO_SUPERINTERFACES.contains(impl.getNameAsString())) return true;
+            }
+            return false;
         }
     }
 

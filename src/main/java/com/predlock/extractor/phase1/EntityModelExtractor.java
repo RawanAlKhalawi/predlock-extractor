@@ -66,16 +66,21 @@ public class EntityModelExtractor {
      */
     public EntityModel extract(String projectPath) {
         EntityModel model = new EntityModel();
-
-        // Parse all .java files (adapted from HBSniff EntityParser.parseFromDir)
         List<CompilationUnit> cus = ParseUtils.parseFromDir(projectPath);
 
-        // Filter to @Entity classes (adapted from HBSniff EntityParser.getEntities)
-        // and visit each one
+        // Pass 1: index every class declaration by simple name so we can resolve
+        // superclasses and @MappedSuperclass parents within the project source.
+        Map<String, ClassOrInterfaceDeclaration> classIndex = new HashMap<>();
         for (CompilationUnit cu : cus) {
-            cu.accept(new EntityVisitor(model), null);
+            cu.findAll(ClassOrInterfaceDeclaration.class).forEach(c -> {
+                classIndex.putIfAbsent(c.getNameAsString(), c);
+            });
         }
 
+        // Pass 2: visit @Entity classes, walking inheritance chains for each.
+        for (CompilationUnit cu : cus) {
+            cu.accept(new EntityVisitor(model, classIndex), null);
+        }
         return model;
     }
 
@@ -85,114 +90,131 @@ public class EntityModelExtractor {
      * and MemberValuePair inspection.
      */
     private static class EntityVisitor extends VoidVisitorAdapter<Void> {
-
         private final EntityModel model;
+        private final Map<String, ClassOrInterfaceDeclaration> classIndex;
 
-        EntityVisitor(EntityModel model) {
+        EntityVisitor(EntityModel model, Map<String, ClassOrInterfaceDeclaration> classIndex) {
             this.model = model;
+            this.classIndex = classIndex;
         }
 
         @Override
         public void visit(ClassOrInterfaceDeclaration cls, Void arg) {
             super.visit(cls, arg);
 
-            // Check if class has @Entity annotation (adapted from HBSniff getEntities)
-            boolean isEntity = false;
-            for (AnnotationExpr annotation : cls.getAnnotations()) {
-                if (annotation.getNameAsString().equals(ENTITY_ANNOT)) {
-                    isEntity = true;
-                    break;
-                }
-            }
-            if (!isEntity) {
-                return;
-            }
+            boolean isEntity = cls.getAnnotations().stream()
+                .anyMatch(a -> a.getNameAsString().equals(ENTITY_ANNOT));
+            if (!isEntity) return;
 
             String className = cls.getNameAsString();
 
-            // Extract @Table(name=...) or default to lowercase class name
+            // @Table resolution unchanged — entity owns its table mapping
             String tableName = className.toLowerCase();
             for (AnnotationExpr annotation : cls.getAnnotations()) {
-                String annotSimpleName = annotation.getNameAsString();
-                // Handle both "Table" and "javax.persistence.Table"
-                // but NOT "org.hibernate.annotations.Table" (which uses appliesTo, not name)
-                if (!TABLE_ANNOT_QUALIFIED.contains(annotSimpleName)) continue;
-
+                if (!TABLE_ANNOT_QUALIFIED.contains(annotation.getNameAsString())) continue;
                 String name = getAnnotationAttribute(annotation, NAME_ATTR);
-                if (name != null && !name.isBlank()) {
-                    tableName = name;
-                    break;   // found the JPA @Table with a real name — done
-                }
-                // name was null (e.g. Hibernate @Table with only appliesTo) — keep scanning
+                if (name != null && !name.isBlank()) { tableName = name; break; }
             }
             model.getEntityToTable().put(className, tableName);
 
-            // Process fields
-            for (FieldDeclaration field : cls.getFields()) {
-                for (VariableDeclarator var : field.getVariables()) {
-                    String fieldName = var.getNameAsString();
-                    String qualifiedField = className + "." + fieldName;
+            // Walk leaf → root, but skip duplicate field names (leaf shadows parent)
+            Set<String> seenFields = new HashSet<>();
+            for (ClassOrInterfaceDeclaration c : walkInheritanceChain(cls)) {
+                for (FieldDeclaration field : c.getFields()) {
+                    if (field.isStatic()) continue;
+                    if (hasAnnotation(field, "Transient")) continue;
 
-                    // Check for relationship annotations
-                    // Adapted from HBSniff Fetch/OneByOne detector pattern:
-                    // iterate annotations, check name, read MemberValuePair for fetch
-                    String relAnnot = null;
-                    for (AnnotationExpr annotation : field.getAnnotations()) {
-                        if (RELATIONSHIP_ANNOTS.contains(annotation.getNameAsString())) {
-                            relAnnot = annotation.getNameAsString();
-                            break;
-                        }
-                    }
+                    for (VariableDeclarator var : field.getVariables()) {
+                        String fieldName = var.getNameAsString();
+                        if (!seenFields.add(fieldName.toLowerCase(Locale.ROOT))) continue;
 
-                    if (relAnnot != null) {
-                        // Build RelationshipInfo
-                        String relationType = toRelationType(relAnnot);
-
-                        // Read fetch type (adapted from HBSniff: check MemberValuePair named "fetch")
-                        String fetchType = getDefaultFetchType(relAnnot);
-                        for (AnnotationExpr annotation : field.getAnnotations()) {
-                            if (annotation.getNameAsString().equals(relAnnot)) {
-                                String fetchVal = getAnnotationAttribute(annotation, FETCH_ATTR);
-                                if (fetchVal != null) {
-                                    if (fetchVal.contains(EAGER)) {
-                                        fetchType = EAGER;
-                                    } else if (fetchVal.contains(LAZY)) {
-                                        fetchType = LAZY;
-                                    }
-                                }
-                                break;
-                            }
-                        }
-
-                        // Read @JoinColumn(name=...)
-                        String joinColumn = null;
-                        for (AnnotationExpr annotation : field.getAnnotations()) {
-                            if (annotation.getNameAsString().equals(JOIN_COLUMN_ANNOT)) {
-                                joinColumn = getAnnotationAttribute(annotation, NAME_ATTR);
-                                break;
-                            }
-                        }
-
-                        // Determine target entity from field type
-                        String targetEntity = extractTargetEntity(var.getType());
-
-                        model.getRelationships().put(qualifiedField,
-                                new RelationshipInfo(targetEntity, joinColumn, fetchType, relationType));
-                    } else {
-                        // Regular field: extract @Column(name=...) or use field name as-is
-                        String columnName = fieldName;
-                        for (AnnotationExpr annotation : field.getAnnotations()) {
-                            if (annotation.getNameAsString().equals(COLUMN_ANNOT)) {
-                                String name = getAnnotationAttribute(annotation, NAME_ATTR);
-                                if (name != null) {
-                                    columnName = name;
-                                }
-                                break;
-                            }
-                        }
-                        model.getFieldToColumn().put(qualifiedField, columnName);
+                        // Index every field under the LEAF entity's qualified name,
+                        // regardless of which class actually declared it. PartTree and
+                        // Phase 3 look up "Condition.activityStatus", not
+                        // "SimpleAuditingEntity.activityStatus".
+                        String qualifiedField = className + "." + fieldName;
+                        processField(field, var, fieldName, qualifiedField);
                     }
                 }
+            }
+        }
+
+        /** Returns leaf class first, then each superclass / @MappedSuperclass parent
+         *  resolvable within the project source. Library bases (e.g. Spring's
+         *  Persistable<ID>) are silently skipped — they're not in classIndex. */
+        private List<ClassOrInterfaceDeclaration> walkInheritanceChain(
+            ClassOrInterfaceDeclaration leaf) {
+            List<ClassOrInterfaceDeclaration> chain = new ArrayList<>();
+            Set<String> visited = new HashSet<>();
+            ClassOrInterfaceDeclaration current = leaf;
+            while (current != null && visited.add(current.getNameAsString())) {
+                chain.add(current);
+                ClassOrInterfaceDeclaration next = null;
+                for (ClassOrInterfaceType ext : current.getExtendedTypes()) {
+                    ClassOrInterfaceDeclaration parent = classIndex.get(ext.getNameAsString());
+                    if (parent == null) continue;
+                    // Only walk into @Entity, @MappedSuperclass, or plain abstract bases
+                    boolean isInheritable = parent.getAnnotations().stream()
+                        .map(AnnotationExpr::getNameAsString)
+                        .anyMatch(n -> n.equals("Entity") || n.equals("MappedSuperclass"))
+                        || parent.isAbstract();
+                    if (isInheritable) { next = parent; break; }
+                }
+                current = next;
+            }
+            return chain;
+        }
+
+        private boolean hasAnnotation(FieldDeclaration field, String name) {
+            return field.getAnnotations().stream()
+                .anyMatch(a -> a.getNameAsString().equals(name));
+        }
+
+        /** Extracted from the original visit() method body — relationship/column logic
+         *  unchanged, just lifted into a helper so we can call it per-field. */
+        private void processField(FieldDeclaration field, VariableDeclarator var,
+                                  String fieldName, String qualifiedField) {
+            String relAnnot = null;
+            for (AnnotationExpr annotation : field.getAnnotations()) {
+                if (RELATIONSHIP_ANNOTS.contains(annotation.getNameAsString())) {
+                    relAnnot = annotation.getNameAsString();
+                    break;
+                }
+            }
+
+            if (relAnnot != null) {
+                String relationType = toRelationType(relAnnot);
+                String fetchType = getDefaultFetchType(relAnnot);
+                for (AnnotationExpr annotation : field.getAnnotations()) {
+                    if (annotation.getNameAsString().equals(relAnnot)) {
+                        String fetchVal = getAnnotationAttribute(annotation, FETCH_ATTR);
+                        if (fetchVal != null) {
+                            if (fetchVal.contains(EAGER)) fetchType = EAGER;
+                            else if (fetchVal.contains(LAZY)) fetchType = LAZY;
+                        }
+                        break;
+                    }
+                }
+                String joinColumn = null;
+                for (AnnotationExpr annotation : field.getAnnotations()) {
+                    if (annotation.getNameAsString().equals(JOIN_COLUMN_ANNOT)) {
+                        joinColumn = getAnnotationAttribute(annotation, NAME_ATTR);
+                        break;
+                    }
+                }
+                String targetEntity = extractTargetEntity(var.getType());
+                model.getRelationships().put(qualifiedField,
+                    new RelationshipInfo(targetEntity, joinColumn, fetchType, relationType));
+            } else {
+                String columnName = fieldName;
+                for (AnnotationExpr annotation : field.getAnnotations()) {
+                    if (annotation.getNameAsString().equals(COLUMN_ANNOT)) {
+                        String name = getAnnotationAttribute(annotation, NAME_ATTR);
+                        if (name != null) columnName = name;
+                        break;
+                    }
+                }
+                model.getFieldToColumn().put(qualifiedField, columnName);
             }
         }
     }

@@ -152,10 +152,16 @@ public class SqlQueryCollector {
         }
 
         for (Map.Entry<String, Class<?>> entry : typedFields.entrySet()) {
-            String field      = entry.getKey();
-            Class<?> type     = entry.getValue();
-            String descriptor = "L" + type.getName().replace('.', '/') + ";";
-            emitFieldWithAccessors(cw, internalName, field, descriptor, "()" + descriptor);
+            String field  = entry.getKey();
+            Class<?> type = entry.getValue();
+            if (type == Boolean.class || type == boolean.class) {
+                // Primitive boolean with isXxx() getter — required by Spring Data
+                // PartTree for IsTrue/IsFalse predicates and Java Introspector
+                emitBooleanFieldWithAccessors(cw, internalName, field);
+            } else {
+                String descriptor = "L" + type.getName().replace('.', '/') + ";";
+                emitFieldWithAccessors(cw, internalName, field, descriptor, "()" + descriptor);
+            }
         }
 
         cw.visitEnd();
@@ -187,6 +193,33 @@ public class SqlQueryCollector {
             smv.visitTypeInsn(Opcodes.CHECKCAST, castTarget);
         }
         smv.visitFieldInsn(Opcodes.PUTFIELD, ownerInternal, fieldName, fieldDescriptor);
+        smv.visitInsn(Opcodes.RETURN);
+        smv.visitMaxs(0, 0);
+        smv.visitEnd();
+    }
+
+    private static void emitBooleanFieldWithAccessors(ClassWriter cw, String ownerInternal,
+                                                      String fieldName) {
+        cw.visitField(Opcodes.ACC_PRIVATE, fieldName, "Z", null, null).visitEnd();
+
+        String cap = Character.toUpperCase(fieldName.charAt(0)) + fieldName.substring(1);
+
+        // isXxx() — the canonical JavaBeans getter for boolean primitives.
+        // Java Introspector, Spring BeanWrapper, and Spring Data PropertyPath
+        // all require this prefix (not getXxx) to recognise a boolean property.
+        MethodVisitor gmv = cw.visitMethod(Opcodes.ACC_PUBLIC, "is" + cap, "()Z", null, null);
+        gmv.visitCode();
+        gmv.visitVarInsn(Opcodes.ALOAD, 0);
+        gmv.visitFieldInsn(Opcodes.GETFIELD, ownerInternal, fieldName, "Z");
+        gmv.visitInsn(Opcodes.IRETURN);
+        gmv.visitMaxs(0, 0);
+        gmv.visitEnd();
+
+        MethodVisitor smv = cw.visitMethod(Opcodes.ACC_PUBLIC, "set" + cap, "(Z)V", null, null);
+        smv.visitCode();
+        smv.visitVarInsn(Opcodes.ALOAD, 0);
+        smv.visitVarInsn(Opcodes.ILOAD, 1);
+        smv.visitFieldInsn(Opcodes.PUTFIELD, ownerInternal, fieldName, "Z");
         smv.visitInsn(Opcodes.RETURN);
         smv.visitMaxs(0, 0);
         smv.visitEnd();
@@ -579,7 +612,13 @@ public class SqlQueryCollector {
                 }
             }
 
-            for (String common : List.of("id", "name", "status", "createdAt", "updatedAt")) {
+            for (String boolField : List.of("activityStatus", "deleted", "active", "enabled", "visible")) {
+                if (!simpleFields.contains(boolField) && !typedFields.containsKey(boolField)) {
+                    typedFields.put(boolField, Boolean.class);
+                }
+            }
+            for (String common : List.of("id", "name", "status", "type", "code",
+                "createdAt", "updatedAt", "createdBy", "updatedBy")) {
                 if (!simpleFields.contains(common) && !typedFields.containsKey(common)) {
                     simpleFields.add(common);
                 }
@@ -709,16 +748,25 @@ public class SqlQueryCollector {
 
         private Class<?> buildNestedEntityClass(String targetEntity) {
             List<String> targetFields = new ArrayList<>();
+            Map<String, Class<?>> targetTypedFields = new LinkedHashMap<>();
+
             String prefix = targetEntity + ".";
             for (String key : entityModel.getFieldToColumn().keySet()) {
                 if (key.startsWith(prefix)) {
                     targetFields.add(key.substring(prefix.length()));
                 }
             }
-            for (String common : List.of("id", "name", "status", "createdAt", "updatedAt")) {
-                if (!targetFields.contains(common)) targetFields.add(common);
+            for (String boolField : List.of("activityStatus", "deleted", "active", "enabled", "visible")) {
+                if (!targetFields.contains(boolField)) {
+                    targetTypedFields.put(boolField, Boolean.class);
+                }
             }
-            return buildDynamicEntityClass(targetEntity, targetFields, Collections.emptyMap());
+            for (String common : List.of("id", "name", "status", "createdAt", "updatedAt")) {
+                if (!targetFields.contains(common) && !targetTypedFields.containsKey(common)) {
+                    targetFields.add(common);
+                }
+            }
+            return buildDynamicEntityClass(targetEntity, targetFields, targetTypedFields);
         }
 
         // -----------------------------------------------------------------
