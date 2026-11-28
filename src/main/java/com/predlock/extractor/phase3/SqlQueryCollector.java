@@ -331,7 +331,7 @@ public class SqlQueryCollector {
 
             for (MethodDeclaration method : cls.getMethods()) {
                 String methodName   = method.getNameAsString();
-                String sourceMethod = className + "." + methodName;
+                String sourceMethod = ParseUtils.methodKey(method);
 
                 // Form A & B: @Query annotation
                 Optional<AnnotationExpr> queryAnnot = method.getAnnotationByName("Query");

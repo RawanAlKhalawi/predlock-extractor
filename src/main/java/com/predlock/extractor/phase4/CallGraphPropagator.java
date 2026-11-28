@@ -67,6 +67,7 @@ public class CallGraphPropagator {
         Map<String, String>  fieldToType       = new HashMap<>();
         Set<String>          newObjectVariables = new HashSet<>();
         Map<String, Integer> callSiteLines = new HashMap<>();
+        Map<String, CallArguments> callArguments = new HashMap<>();
 
         // Static Java type of each method call's receiver expression, keyed by
         // "callerSig|calledMethod#occurrence" (with a "callerSig|calledMethod"
@@ -77,10 +78,13 @@ public class CallGraphPropagator {
         // inferImplicitSql skips emission rather than guessing by field name.
         Map<String, String>  callReceiverTypes = new HashMap<>();
 
+        List<CompilationUnit> compilationUnits = projectPath == null
+            ? List.of() : ParseUtils.parseFromDir(projectPath);
+        Map<String, List<String>> methodNameIndex = buildMethodNameIndex(compilationUnits);
         Map<String, List<String>> callGraph = buildCallGraph(
-            projectPath, saveCallTypes, saveFetchSources,
+            compilationUnits, saveCallTypes, saveFetchSources,
             fieldToType, newObjectVariables, callSiteLines,
-            callReceiverTypes);
+            callReceiverTypes, callArguments);
 
         Map<String, TransactionTemplate> templateMap = new HashMap<>();
         for (TransactionTemplate t : templates) {
@@ -101,7 +105,7 @@ public class CallGraphPropagator {
             walkCallGraph(template.getMethodSignature(), callGraph, sqlMap, entityModel,
                 templateMap, template, orderedStatements, callChain, visited,
                 saveCallTypes, saveFetchSources, fieldToType, newObjectVariables,
-                callSiteLines, callReceiverTypes);
+                callSiteLines, callReceiverTypes, callArguments, methodNameIndex);
 
             List<SqlOperation> merged = mergeImplicitSetterUpdates(
                 orderedStatements, template.getMethodSignature());
@@ -137,17 +141,115 @@ public class CallGraphPropagator {
     private static final Set<String> FIND_PREFIXES = Set.of(
         "find", "get", "query", "search", "read", "stream", "count", "exists");
 
-    private Map<String, List<String>> buildCallGraph(String projectPath,
+    private record CallArguments(List<String> staticTypes) {}
+
+    private List<String> resolveSignature(String signature, Map<String, List<String>> methodNameIndex) {
+        int dot = signature.lastIndexOf('.');
+        if (dot < 0) return List.of(signature);
+        int open = signature.indexOf('(', dot);
+        String typeName = signature.substring(0, dot);
+        String methodName = signature.substring(dot + 1, open < 0 ? signature.length() : open);
+        List<String> argumentTypes = null;
+        if (open >= 0 && signature.endsWith(")")) {
+            String arguments = signature.substring(open + 1, signature.length() - 1);
+            argumentTypes = arguments.isEmpty() ? List.of() : Arrays.asList(arguments.split(","));
+        }
+        List<String> resolved = resolveCallee(typeName, methodName, argumentTypes, methodNameIndex);
+        return resolved.isEmpty() ? List.of(signature) : resolved;
+    }
+
+    private List<String> resolveReference(String reference, List<String> argumentTypes,
+                                          Map<String, String> fieldToType,
+                                          Map<String, List<String>> methodNameIndex) {
+        int dot = reference.lastIndexOf('.');
+        if (dot < 0) return List.of(reference);
+        String scope = reference.substring(0, dot);
+        String typeName = fieldToType.getOrDefault(scope, scope);
+        String method = reference.substring(dot + 1);
+        List<String> resolved = resolveCallee(typeName, method, argumentTypes, methodNameIndex);
+        if (!resolved.isEmpty()) return resolved;
+        return List.of(reference);
+    }
+
+    private List<String> resolveCallee(String typeName, String methodName, List<String> argumentTypes,
+                                       Map<String, List<String>> methodNameIndex) {
+        if (typeName == null || typeName.isBlank()) return List.of();
+        String simpleType = typeName;
+        int lastDot = simpleType.lastIndexOf('.');
+        if (lastDot >= 0) simpleType = simpleType.substring(lastDot + 1);
+        int genericStart = simpleType.indexOf('<');
+        if (genericStart >= 0) simpleType = simpleType.substring(0, genericStart);
+
+        List<String> matches = filterCandidates(
+            methodNameIndex.get(simpleType + "." + methodName), argumentTypes);
+        if (matches.isEmpty() && !simpleType.endsWith("Impl")) {
+            matches = filterCandidates(
+                methodNameIndex.get(simpleType + "Impl." + methodName), argumentTypes);
+        }
+        if (matches.size() > 1) {
+            log.debug("Ambiguous call to {}.{} with argument types {}; using candidates {}",
+                simpleType, methodName, argumentTypes, matches);
+        }
+        return matches;
+    }
+
+    private List<String> filterCandidates(List<String> candidates, List<String> argumentTypes) {
+        if (candidates == null) return List.of();
+        List<String> matches = new ArrayList<>();
+        for (String candidate : candidates) {
+            List<String> parameterTypes = signatureParameterTypes(candidate);
+            if (argumentTypes != null && parameterTypes.size() != argumentTypes.size()) continue;
+            boolean matchingTypes = true;
+            if (argumentTypes != null) {
+                for (int i = 0; i < argumentTypes.size(); i++) {
+                    String argumentType = argumentTypes.get(i);
+                    if (argumentType != null && !argumentType.equals(parameterTypes.get(i))) {
+                        matchingTypes = false;
+                        break;
+                    }
+                }
+            }
+            if (matchingTypes) matches.add(candidate);
+        }
+        return matches;
+    }
+
+    private List<String> signatureParameterTypes(String signature) {
+        int open = signature.indexOf('(');
+        int close = signature.lastIndexOf(')');
+        if (open < 0 || close <= open + 1) return List.of();
+        return Arrays.asList(signature.substring(open + 1, close).split(","));
+    }
+
+    private boolean isOverloaded(String methodKey, Map<String, List<String>> methodNameIndex) {
+        int open = methodKey.indexOf('(');
+        if (open < 0) return false;
+        return methodNameIndex.getOrDefault(methodKey.substring(0, open), List.of()).size() > 1;
+    }
+
+    private Map<String, List<String>> buildMethodNameIndex(List<CompilationUnit> cus) {
+        Map<String, List<String>> index = new HashMap<>();
+        for (CompilationUnit cu : cus) {
+            for (ClassOrInterfaceDeclaration cls : cu.findAll(ClassOrInterfaceDeclaration.class)) {
+                for (MethodDeclaration method : cls.getMethods()) {
+                    String fullKey = ParseUtils.methodKey(method);
+                    String nameKey = fullKey.substring(0, fullKey.indexOf('('));
+                    index.computeIfAbsent(nameKey, ignored -> new ArrayList<>()).add(fullKey);
+                }
+            }
+        }
+        return index;
+    }
+
+    private Map<String, List<String>> buildCallGraph(List<CompilationUnit> cus,
                                                      Map<String, String> saveCallTypes,
                                                      Map<String, String> saveFetchSources,
                                                      Map<String, String> fieldToType,
                                                      Set<String> newObjectVariables,
                                                      Map<String, Integer> callSiteLines,
-                                                     Map<String, String> callReceiverTypes) {
+                                                     Map<String, String> callReceiverTypes,
+                                                     Map<String, CallArguments> callArguments) {
         Map<String, List<String>> callGraph = new HashMap<>();
-        if (projectPath == null) return callGraph;
-
-        List<CompilationUnit> cus = ParseUtils.parseFromDir(projectPath);
         for (CompilationUnit cu : cus) {
             cu.accept(new VoidVisitorAdapter<Void>() {
                 @Override
@@ -165,9 +267,9 @@ public class CallGraphPropagator {
 
                     Map<String, String> fieldTypes = new HashMap<>();
                     for (FieldDeclaration field : cls.getFields()) {
-                        String typeName = field.getElementType().asString();
                         for (VariableDeclarator vd : field.getVariables()) {
-                            fieldTypes.put(vd.getNameAsString(), typeName);
+                            fieldTypes.put(vd.getNameAsString(),
+                                ParseUtils.simpleErasedTypeName(field.getElementType()));
                         }
                     }
 
@@ -175,7 +277,7 @@ public class CallGraphPropagator {
                     fieldToType.putAll(fieldTypes);
 
                     for (MethodDeclaration method : cls.getMethods()) {
-                        String sig = className + "." + method.getNameAsString();
+                        String sig = ParseUtils.methodKey(method);
 
                         if (method.getBody().isPresent()) {
                             for (VariableDeclarator vd : method.findAll(VariableDeclarator.class)) {
@@ -201,6 +303,9 @@ public class CallGraphPropagator {
                             // Resolve the receiver's static Java type once per call expression.
                             // Result may be null (chained expressions, static calls, etc.).
                             String receiverType = resolveReceiverStaticType(mce, method, fieldTypes);
+                            List<String> argumentTypes = mce.getArguments().stream()
+                                .map(argument -> resolveExpressionStaticType(argument, method, fieldTypes))
+                                .toList();
 
                             String callStr;
                             if (mce.getScope().isPresent()) {
@@ -213,6 +318,10 @@ public class CallGraphPropagator {
                                     int rOcc = callOccurrence.merge(resolvedCallStr, 1, Integer::sum);
                                     callSiteLines.put(sig + "|" + resolvedCallStr + "#" + rOcc, callLine);
                                     callSiteLines.put(sig + "|" + resolvedCallStr, callLine); // last-write fallback
+                                    callArguments.put(sig + "|" + resolvedCallStr + "#" + rOcc,
+                                        new CallArguments(argumentTypes));
+                                    callArguments.put(sig + "|" + resolvedCallStr,
+                                        new CallArguments(argumentTypes));
                                     if (receiverType != null) {
                                         callReceiverTypes.put(sig + "|" + resolvedCallStr + "#" + rOcc, receiverType);
                                         callReceiverTypes.put(sig + "|" + resolvedCallStr, receiverType);
@@ -226,6 +335,9 @@ public class CallGraphPropagator {
                             int occ = callOccurrence.merge(callStr, 1, Integer::sum);
                             callSiteLines.put(sig + "|" + callStr + "#" + occ, callLine);
                             callSiteLines.put(sig + "|" + callStr, callLine); // last-write fallback
+                            callArguments.put(sig + "|" + callStr + "#" + occ,
+                                new CallArguments(argumentTypes));
+                            callArguments.put(sig + "|" + callStr, new CallArguments(argumentTypes));
                             if (receiverType != null) {
                                 callReceiverTypes.put(sig + "|" + callStr + "#" + occ, receiverType);
                                 callReceiverTypes.put(sig + "|" + callStr, receiverType);
@@ -470,17 +582,28 @@ public class CallGraphPropagator {
                                Map<String, String> fieldToType,
                                Set<String> newObjectVariables,
                                Map<String, Integer> callSiteLines,
-                               Map<String, String> callReceiverTypes) {
+                               Map<String, String> callReceiverTypes,
+                               Map<String, CallArguments> callArguments,
+                               Map<String, List<String>> methodNameIndex) {
         if (visited.contains(methodSig)) return;
         visited.add(methodSig);
         callChain.add(methodSig);
 
-        List<SqlOperation> ops = sqlMap.get(methodSig);
-        if (ops != null) orderedStatements.addAll(ops);
+        for (String key : resolveSignature(methodSig, methodNameIndex)) {
+            List<SqlOperation> ops = sqlMap.get(key);
+            if (ops != null) orderedStatements.addAll(ops);
+        }
 
-        List<String> calledMethods = callGraph.getOrDefault(methodSig, Collections.emptyList());
+        List<String> calledMethods = new ArrayList<>();
+        for (String key : resolveSignature(methodSig, methodNameIndex)) {
+            calledMethods.addAll(callGraph.getOrDefault(key, Collections.emptyList()));
+        }
         if (calledMethods.isEmpty()) {
-            TransactionTemplate t = templateMap.get(methodSig);
+            TransactionTemplate t = null;
+            for (String key : resolveSignature(methodSig, methodNameIndex)) {
+                t = templateMap.get(key);
+                if (t != null) break;
+            }
             if (t != null && t.getCalledMethods() != null) {
                 calledMethods = t.getCalledMethods();
             }
@@ -490,8 +613,40 @@ public class CallGraphPropagator {
         Map<String, Integer> walkSaveOccurrence = new HashMap<>();
         Map<String, Integer> walkCallOccurrence = new HashMap<>();
 
-        for (String calledMethod : calledMethods) {
+        for (String rawCalledMethod : calledMethods) {
+            String calledMethod = rawCalledMethod;
             int callOcc = walkCallOccurrence.merge(calledMethod, 1, Integer::sum);
+            CallArguments arguments = callArguments.get(methodSig + "|" + calledMethod + "#" + callOcc);
+            if (arguments == null) arguments = callArguments.get(methodSig + "|" + calledMethod);
+            List<String> argumentTypes = arguments == null ? null : arguments.staticTypes();
+            String receiverType = callReceiverTypes.getOrDefault(
+                methodSig + "|" + calledMethod + "#" + callOcc,
+                callReceiverTypes.get(methodSig + "|" + calledMethod));
+            int rawDot = calledMethod.lastIndexOf('.');
+            String rawScope = rawDot > 0 ? calledMethod.substring(0, rawDot) : "";
+            String methodName = rawDot > 0 ? calledMethod.substring(rawDot + 1) : calledMethod;
+            String typeName = receiverType != null ? receiverType
+                : fieldToType.getOrDefault(rawScope, rawScope);
+            List<String> targets = resolveCallee(typeName, methodName, argumentTypes, methodNameIndex);
+            if (targets.isEmpty()) {
+                targets = new ArrayList<>();
+                targets.add(calledMethod);
+                if (!rawScope.isEmpty()) {
+                    String resolvedType = fieldToType.get(rawScope);
+                    if (resolvedType != null) {
+                        targets.add(resolvedType + "." + methodName);
+                        if (!resolvedType.endsWith("Impl")) {
+                            targets.add(resolvedType + "Impl." + methodName);
+                        }
+                    }
+                    if (!targets.isEmpty() && targets.stream().allMatch(target -> {
+                        TransactionTemplate called = templateMap.get(target);
+                        return called != null && "REQUIRES_NEW".equals(called.getPropagation());
+                    })) {
+                        continue;
+                    }
+                }
+            }
 
             int dotIdx = calledMethod.lastIndexOf('.');
             if (dotIdx > 0 && SAVE_METHODS.contains(calledMethod.substring(dotIdx + 1))) {
@@ -501,23 +656,11 @@ public class CallGraphPropagator {
                 }
             }
 
-            TransactionTemplate calledTemplate = templateMap.get(calledMethod);
-            if (calledTemplate != null && "REQUIRES_NEW".equals(calledTemplate.getPropagation())) {
-                continue;
-            }
-
             int callSiteLine = callSiteLines.getOrDefault(
                 methodSig + "|" + calledMethod + "#" + callOcc,
                 callSiteLines.getOrDefault(methodSig + "|" + calledMethod, 0));
 
             if (!isSetterOnNewObject(calledMethod, methodSig, newObjectVariables)) {
-                // Look up the static type of the receiver expression. null means
-                // the call was chained / unresolvable (e.g. a.getB().setC(...)),
-                // in which case inferImplicitSql will skip emission.
-                String receiverType = callReceiverTypes.getOrDefault(
-                    methodSig + "|" + calledMethod + "#" + callOcc,
-                    callReceiverTypes.get(methodSig + "|" + calledMethod));
-
                 int sizeBefore = orderedStatements.size();
                 inferImplicitSql(calledMethod, entityModel, rootTemplate,
                     orderedStatements, receiverType);
@@ -532,75 +675,73 @@ public class CallGraphPropagator {
                 }
             }
 
-            List<SqlOperation> calledOps = sqlMap.get(calledMethod);
-            if (calledOps == null) {
-                int dot = calledMethod.indexOf('.');
-                if (dot > 0) {
-                    String fieldName = calledMethod.substring(0, dot);
-                    String typeName  = fieldToType.get(fieldName);
-                    if (typeName != null) {
-                        String resolvedKey = typeName + calledMethod.substring(dot);
-                        calledOps = sqlMap.get(resolvedKey);
-                        if (callSiteLine == 0) {
-                            callSiteLine = callSiteLines.getOrDefault(
-                                methodSig + "|" + resolvedKey + "#" + callOcc,
-                                callSiteLines.getOrDefault(methodSig + "|" + resolvedKey, 0));
-                        }
-                        // Fallback: Phase 3 emits SQL ops for em.merge / @Query / etc. keyed
-                        // under the IMPLEMENTING class (e.g. CustomerDaoImpl.save), but the
-                        // calling field is typically declared as the INTERFACE
-                        // (e.g. customerDao : CustomerDao). Try the conventional "Impl"
-                        // suffix so Phase 3's emissions reach interface-typed callers.
-                        if (calledOps == null && !typeName.endsWith("Impl")) {
-                            String implKey = typeName + "Impl" + calledMethod.substring(dot);
-                            calledOps = sqlMap.get(implKey);
-                        }
+            for (String target : targets) {
+                TransactionTemplate calledTemplate = templateMap.get(target);
+                if (calledTemplate != null && "REQUIRES_NEW".equals(calledTemplate.getPropagation())) {
+                    continue;
+                }
+
+                List<String> sqlKeys = new ArrayList<>();
+                sqlKeys.add(target);
+                String targetType = target.substring(0, target.lastIndexOf('.'));
+                int targetOpen = target.indexOf('(', target.lastIndexOf('.'));
+                String targetName = target.substring(target.lastIndexOf('.') + 1,
+                    targetOpen < 0 ? target.length() : targetOpen);
+                if (!sqlMap.containsKey(target) && !targetType.endsWith("Impl")) {
+                    sqlKeys.addAll(resolveCallee(targetType + "Impl", targetName,
+                        argumentTypes, methodNameIndex));
+                }
+
+                boolean foundOps = false;
+                for (String sqlKey : sqlKeys) {
+                    List<SqlOperation> calledOps = sqlMap.get(sqlKey);
+                    if (calledOps == null) continue;
+                    foundOps = true;
+                    for (SqlOperation op : calledOps) {
+                        int effectiveLine = callSiteLine > 0 ? callSiteLine : op.getLineNumber();
+                        orderedStatements.add(new SqlOperation(
+                            op.getType(), op.getRawSql(), op.getTables(),
+                            op.getWhereCondition(), op.getSourceMethod(), effectiveLine));
                     }
                 }
-            }
+                if (foundOps && !callChain.contains(target)) callChain.add(target);
 
-            if (calledOps != null) {
-                for (SqlOperation op : calledOps) {
-                    int effectiveLine = callSiteLine > 0 ? callSiteLine : op.getLineNumber();
-                    orderedStatements.add(new SqlOperation(
-                        op.getType(), op.getRawSql(), op.getTables(),
-                        op.getWhereCondition(), op.getSourceMethod(), effectiveLine));
+                if (!foundOps && callSiteLine > 0
+                    && isFindMethodCall(calledMethod)
+                    && isRepositoryCall(calledMethod, fieldToType)) {
+                    String tableName = inferTableFromCall(calledMethod, entityModel, fieldToType);
+                    if (tableName != null) {
+                        orderedStatements.add(new SqlOperation(
+                            "SELECT",
+                            "SELECT * FROM " + tableName + " WHERE id = ?",
+                            List.of(tableName), "id = ?", calledMethod, callSiteLine));
+                        if (!callChain.contains(calledMethod)) callChain.add(calledMethod);
+                    }
                 }
-                if (!callChain.contains(calledMethod)) callChain.add(calledMethod);
 
-            } else if (callSiteLine > 0
-                && isFindMethodCall(calledMethod)
-                && isRepositoryCall(calledMethod, fieldToType)) {
-                String tableName = inferTableFromCall(calledMethod, entityModel, fieldToType);
-                if (tableName != null) {
-                    orderedStatements.add(new SqlOperation(
-                        "SELECT",
-                        "SELECT * FROM " + tableName + " WHERE id = ?",
-                        List.of(tableName), "id = ?", calledMethod, callSiteLine));
-                    if (!callChain.contains(calledMethod)) callChain.add(calledMethod);
+                {
+                    int sDot = calledMethod.lastIndexOf('.');
+                    String sScope = sDot > 0 ? calledMethod.substring(0, sDot) : "";
+                    String sMethod = sDot > 0 ? calledMethod.substring(sDot + 1) : calledMethod;
+                    boolean overloadedCall = isOverloaded(target, methodNameIndex);
+                    if (!(SAVE_METHODS.contains(sMethod) && typeNames.contains(sScope))
+                        && !(overloadedCall && sqlMap.containsKey(target))) {
+                        int saveOcc = walkSaveOccurrence.getOrDefault(calledMethod, 0);
+                        inferSaveType(calledMethod, methodSig, saveCallTypes, saveFetchSources,
+                            entityModel, orderedStatements, sqlMap, fieldToType, saveOcc,
+                            callSiteLine, callSiteLines, methodNameIndex);
+                    }
                 }
-            }
 
-            {
-                int    sDot    = calledMethod.lastIndexOf('.');
-                String sScope  = sDot > 0 ? calledMethod.substring(0, sDot) : "";
-                String sMethod = sDot > 0 ? calledMethod.substring(sDot + 1) : calledMethod;
-                if (!(SAVE_METHODS.contains(sMethod) && typeNames.contains(sScope))) {
-                    int saveOcc = walkSaveOccurrence.getOrDefault(calledMethod, 0);
-                    inferSaveType(calledMethod, methodSig, saveCallTypes, saveFetchSources,
-                        entityModel, orderedStatements, sqlMap, fieldToType, saveOcc,
-                        callSiteLine, callSiteLines);
+                if (callGraph.containsKey(target) && !visited.contains(target)) {
+                    int open = target.indexOf('(');
+                    String targetMethod = target.substring(target.lastIndexOf('.') + 1, open);
+                    if (OPAQUE_METHODS.contains(targetMethod)) continue;
+                    walkCallGraph(target, callGraph, sqlMap, entityModel,
+                        templateMap, rootTemplate, orderedStatements, callChain, visited,
+                        saveCallTypes, saveFetchSources, fieldToType, newObjectVariables,
+                        callSiteLines, callReceiverTypes, callArguments, methodNameIndex);
                 }
-            }
-
-            if (callGraph.containsKey(calledMethod) && !visited.contains(calledMethod)) {
-                int    oDot    = calledMethod.lastIndexOf('.');
-                String oMethod = oDot > 0 ? calledMethod.substring(oDot + 1) : calledMethod;
-                if (OPAQUE_METHODS.contains(oMethod)) continue;
-                walkCallGraph(calledMethod, callGraph, sqlMap, entityModel,
-                    templateMap, rootTemplate, orderedStatements, callChain, visited,
-                    saveCallTypes, saveFetchSources, fieldToType, newObjectVariables,
-                    callSiteLines, callReceiverTypes);
             }
         }
     }
@@ -665,7 +806,8 @@ public class CallGraphPropagator {
                                Map<String, String> fieldToType,
                                int occurrence,
                                int callSiteLine,
-                               Map<String, Integer> callSiteLines) {
+                               Map<String, Integer> callSiteLines,
+                               Map<String, List<String>> methodNameIndex) {
         int dotIdx = calledMethod.lastIndexOf('.');
         if (dotIdx < 0) return;
         String methodName = calledMethod.substring(dotIdx + 1);
@@ -693,15 +835,12 @@ public class CallGraphPropagator {
             if (fetchSource == null) fetchSource = saveFetchSources.get(callerMethodSig + ":" + calledMethod);
             if (fetchSource == null) fetchSource = saveFetchSources.get(calledMethod);
             if (fetchSource != null) {
-                List<SqlOperation> fetchOps = sqlMap.get(fetchSource);
-                if (fetchOps == null) {
-                    int fDot = fetchSource.indexOf('.');
-                    if (fDot > 0) {
-                        String fType = fieldToType.get(fetchSource.substring(0, fDot));
-                        if (fType != null) fetchOps = sqlMap.get(fType + fetchSource.substring(fDot));
-                    }
+                List<SqlOperation> fetchOps = new ArrayList<>();
+                for (String fetchKey : resolveReference(fetchSource, null, fieldToType, methodNameIndex)) {
+                    List<SqlOperation> resolvedOps = sqlMap.get(fetchKey);
+                    if (resolvedOps != null) fetchOps.addAll(resolvedOps);
                 }
-                if (fetchOps != null) {
+                if (!fetchOps.isEmpty()) {
                     orderedStatements.addAll(0, fetchOps);
                 } else {
                     String repoScope = calledMethod.substring(0, dotIdx);
@@ -981,14 +1120,18 @@ public class CallGraphPropagator {
         }
 
         if (scope instanceof CastExpr ce) {
-            return ce.getType().asString();
+            return ParseUtils.simpleErasedTypeName(ce.getType());
         }
         if (scope instanceof ObjectCreationExpr oce) {
-            return oce.getType().asString();
+            return ParseUtils.simpleErasedTypeName(oce.getType());
         }
         if (scope instanceof ThisExpr) {
             return method.findAncestor(ClassOrInterfaceDeclaration.class)
                 .map(ClassOrInterfaceDeclaration::getNameAsString).orElse(null);
+        }
+        if (scope instanceof FieldAccessExpr fieldAccess
+            && fieldAccess.getScope() instanceof ThisExpr) {
+            return fieldTypes.get(fieldAccess.getNameAsString());
         }
         if (scope instanceof NameExpr ne) {
             String name = ne.getNameAsString();
@@ -996,7 +1139,7 @@ public class CallGraphPropagator {
             // Method parameters.
             for (Parameter p : method.getParameters()) {
                 if (p.getNameAsString().equals(name)) {
-                    return p.getType().asString();
+                    return ParseUtils.simpleErasedTypeName(p.getType());
                 }
             }
 
@@ -1014,7 +1157,7 @@ public class CallGraphPropagator {
                     best = vd;
                 }
             }
-            if (best != null) return best.getType().asString();
+            if (best != null) return ParseUtils.simpleErasedTypeName(best.getType());
 
             // Fields of the enclosing service class.
             return fieldTypes.get(name);
@@ -1022,6 +1165,47 @@ public class CallGraphPropagator {
 
         // Chained calls (a.b().c()), field accesses (obj.field.x()), array
         // access, etc. — not resolved statically.
+        return null;
+    }
+
+    private String resolveExpressionStaticType(Expression expression, MethodDeclaration method,
+                                               Map<String, String> fieldTypes) {
+        while (expression instanceof EnclosedExpr enclosed) {
+            expression = enclosed.getInner();
+        }
+        if (expression instanceof CastExpr cast) {
+            return ParseUtils.simpleErasedTypeName(cast.getType());
+        }
+        if (expression instanceof ObjectCreationExpr creation) {
+            return ParseUtils.simpleErasedTypeName(creation.getType());
+        }
+        if (expression instanceof FieldAccessExpr fieldAccess
+            && fieldAccess.getScope() instanceof ThisExpr) {
+            return fieldTypes.get(fieldAccess.getNameAsString());
+        }
+        if (expression instanceof NameExpr nameExpr) {
+            String name = nameExpr.getNameAsString();
+            for (Parameter parameter : method.getParameters()) {
+                if (parameter.getNameAsString().equals(name)) {
+                    String type = ParseUtils.simpleErasedTypeName(parameter.getType());
+                    return parameter.isVarArgs() ? type + "[]" : type;
+                }
+            }
+
+            int callLine = expression.getBegin().map(position -> position.line).orElse(Integer.MAX_VALUE);
+            VariableDeclarator best = null;
+            int bestLine = -1;
+            for (VariableDeclarator variable : method.findAll(VariableDeclarator.class)) {
+                if (!variable.getNameAsString().equals(name)) continue;
+                int line = variable.getBegin().map(position -> position.line).orElse(-1);
+                if (line <= callLine && line > bestLine) {
+                    best = variable;
+                    bestLine = line;
+                }
+            }
+            if (best != null) return ParseUtils.simpleErasedTypeName(best.getType());
+            return fieldTypes.get(name);
+        }
         return null;
     }
 

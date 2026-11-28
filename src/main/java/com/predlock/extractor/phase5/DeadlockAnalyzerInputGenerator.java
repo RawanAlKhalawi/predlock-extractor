@@ -38,7 +38,7 @@ public class DeadlockAnalyzerInputGenerator {
         // --------------------------------------------------------------------
         // Pre-pass: detect simple-method-name collisions.
         //
-        // The transactionId from Phase 4 is "<SimpleClassName>.<methodName>".
+        // The transactionId from Phase 4 is "<SimpleClassName>.<methodName>(types)".
         // The original implementation collapsed it to just "<methodName>" and
         // emitted ids of the form "T<n>_<methodName>". When two services
         // declare a method with the same name (the canonical example is
@@ -53,8 +53,10 @@ public class DeadlockAnalyzerInputGenerator {
         // backward compatibility with existing analyzer tests and reports.
         // --------------------------------------------------------------------
         Map<String, Integer> simpleNameCounts = new HashMap<>();
+        Map<String, Integer> methodCounts = new HashMap<>();
         for (ResolvedTransaction rt : transactions) {
             simpleNameCounts.merge(simpleMethodName(rt.getTransactionId()), 1, Integer::sum);
+            methodCounts.merge(classMethodName(rt.getTransactionId()), 1, Integer::sum);
         }
 
         List<Map<String, Object>> txList = new ArrayList<>();
@@ -64,15 +66,23 @@ public class DeadlockAnalyzerInputGenerator {
             // Compute the id segment used after the "T<n>_" prefix.
             // - Non-colliding methods: bare method name (e.g. "saveOrder") —
             //   matches the original output for backward compatibility.
-            // - Colliding methods: "<ClassName>_<methodName>" so e.g.
+            // - Same-class overloads: "<ClassName>_<methodName>_<parameterTypes>".
+            // - Colliding method names in different classes: "<ClassName>_<methodName>".
+            //   For example:
             //     T1_CustomerServiceImpl_changePassword
             //     T1_AdminSecurityServiceImpl_changePassword
             //   remain distinguishable in the analyzer's input and reports.
             String txId = rt.getTransactionId();
             String simpleName = simpleMethodName(txId);
-            String idSuffix = simpleNameCounts.getOrDefault(simpleName, 0) > 1
-                ? toIdSegment(txId)
-                : simpleName;
+            String classMethod = classMethodName(txId);
+            String idSuffix;
+            if (methodCounts.getOrDefault(classMethod, 0) > 1) {
+                idSuffix = toIdSegment(classMethod + "_" + parameterTypes(txId));
+            } else {
+                idSuffix = simpleNameCounts.getOrDefault(simpleName, 0) > 1
+                    ? toIdSegment(classMethod)
+                    : simpleName;
+            }
 
             for (int copy = 1; copy <= concurrentCopies; copy++) {
                 Map<String, Object> tx = new LinkedHashMap<>();
@@ -189,24 +199,41 @@ public class DeadlockAnalyzerInputGenerator {
 
     /**
      * Returns the trailing method name from a Phase 4 transaction id of the
-     * form {@code "<SimpleClassName>.<methodName>"}. Returns the input
+     * form {@code "<SimpleClassName>.<methodName>(types)"}. Returns the input
      * unchanged if it has no dot, and the empty string for null input.
      */
     private String simpleMethodName(String transactionId) {
         if (transactionId == null) return "";
         int dot = transactionId.lastIndexOf('.');
-        return dot >= 0 ? transactionId.substring(dot + 1) : transactionId;
+        String method = dot >= 0 ? transactionId.substring(dot + 1) : transactionId;
+        int parameters = method.indexOf('(');
+        return parameters >= 0 ? method.substring(0, parameters) : method;
+    }
+
+    private String classMethodName(String transactionId) {
+        if (transactionId == null) return "";
+        int parameters = transactionId.indexOf('(');
+        return parameters >= 0 ? transactionId.substring(0, parameters) : transactionId;
+    }
+
+    private String parameterTypes(String transactionId) {
+        if (transactionId == null) return "";
+        int open = transactionId.indexOf('(');
+        int close = transactionId.lastIndexOf(')');
+        return open >= 0 && close > open
+            ? transactionId.substring(open + 1, close).replace(',', '_')
+            : "";
     }
 
     /**
-     * Converts a transaction id like {@code "CustomerServiceImpl.changePassword"}
+     * Converts a method signature like {@code "CustomerServiceImpl.changePassword()"}
      * into a JSON-safe id segment by replacing dots with underscores. Used only
      * for transactions whose simple method name collides with another
      * transaction's simple method name; see the pre-pass in {@link #generate}.
      */
     private String toIdSegment(String transactionId) {
         if (transactionId == null) return "";
-        return transactionId.replace('.', '_');
+        return transactionId.replaceAll("[^A-Za-z0-9_]", "_");
     }
 
     private String buildTriggeringLocation(List<String> chain, String sourceMethod,

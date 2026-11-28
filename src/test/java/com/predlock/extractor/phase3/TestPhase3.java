@@ -43,8 +43,8 @@ class TestPhase3 {
 
         Map<String, List<SqlOperation>> result = collector.collect(tempDir.toString(), entityModel);
 
-        assertTrue(result.containsKey("OrderRepository.findByIdNative"));
-        SqlOperation op = result.get("OrderRepository.findByIdNative").get(0);
+        assertTrue(result.containsKey("OrderRepository.findByIdNative(Long)"));
+        SqlOperation op = result.get("OrderRepository.findByIdNative(Long)").get(0);
         assertEquals("SELECT", op.getType());
         assertEquals("SELECT * FROM orders WHERE id = ?1", op.getRawSql());
         assertTrue(op.getTables().contains("orders"));
@@ -65,8 +65,8 @@ class TestPhase3 {
 
         Map<String, List<SqlOperation>> result = collector.collect(tempDir.toString(), entityModel);
 
-        assertTrue(result.containsKey("OrderRepository.findByUserIdJpql"));
-        SqlOperation op = result.get("OrderRepository.findByUserIdJpql").get(0);
+        assertTrue(result.containsKey("OrderRepository.findByUserIdJpql(Long)"));
+        SqlOperation op = result.get("OrderRepository.findByUserIdJpql(Long)").get(0);
         assertEquals("SELECT", op.getType());
         assertTrue(op.getTables().contains("orders"));
         assertNotNull(op.getWhereCondition());
@@ -85,8 +85,8 @@ class TestPhase3 {
 
         Map<String, List<SqlOperation>> result = collector.collect(tempDir.toString(), entityModel);
 
-        assertTrue(result.containsKey("OrderRepository.findByUserId"));
-        SqlOperation op = result.get("OrderRepository.findByUserId").get(0);
+        assertTrue(result.containsKey("OrderRepository.findByUserId(Long)"));
+        SqlOperation op = result.get("OrderRepository.findByUserId(Long)").get(0);
         assertEquals("SELECT", op.getType());
         assertTrue(op.getTables().contains("orders"));
         assertEquals("user_id = ?", op.getWhereCondition());
@@ -105,8 +105,8 @@ class TestPhase3 {
 
         Map<String, List<SqlOperation>> result = collector.collect(tempDir.toString(), entityModel);
 
-        assertTrue(result.containsKey("OrderRepository.deleteByOrderId"));
-        SqlOperation op = result.get("OrderRepository.deleteByOrderId").get(0);
+        assertTrue(result.containsKey("OrderRepository.deleteByOrderId(Long)"));
+        SqlOperation op = result.get("OrderRepository.deleteByOrderId(Long)").get(0);
         assertEquals("DELETE", op.getType());
         assertEquals("order_id = ?", op.getWhereCondition());
     }
@@ -127,8 +127,8 @@ class TestPhase3 {
 
         Map<String, List<SqlOperation>> result = collector.collect(tempDir.toString(), entityModel);
 
-        assertTrue(result.containsKey("ProductService.findProduct"));
-        SqlOperation op = result.get("ProductService.findProduct").get(0);
+        assertTrue(result.containsKey("ProductService.findProduct()"));
+        SqlOperation op = result.get("ProductService.findProduct()").get(0);
         assertEquals("SELECT", op.getType());
         assertTrue(op.getTables().contains("product"));
     }
@@ -149,8 +149,8 @@ class TestPhase3 {
 
         Map<String, List<SqlOperation>> result = collector.collect(tempDir.toString(), entityModel);
 
-        assertTrue(result.containsKey("OrderService.findNewOrders"));
-        SqlOperation op = result.get("OrderService.findNewOrders").get(0);
+        assertTrue(result.containsKey("OrderService.findNewOrders()"));
+        SqlOperation op = result.get("OrderService.findNewOrders()").get(0);
         assertEquals("SELECT", op.getType());
         assertTrue(op.getTables().contains("orders"));
     }

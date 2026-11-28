@@ -37,7 +37,7 @@ class TestPhase2 {
         assertEquals(1, results.size());
 
         TransactionTemplate t = results.get(0);
-        assertEquals("OrderService.placeOrder", t.getMethodSignature());
+        assertEquals("OrderService.placeOrder(Long)", t.getMethodSignature());
         assertEquals("OrderService", t.getClassName());
         assertEquals("placeOrder", t.getMethodName());
         assertEquals("REQUIRED", t.getPropagation());

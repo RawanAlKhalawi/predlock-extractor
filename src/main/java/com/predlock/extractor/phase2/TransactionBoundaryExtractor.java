@@ -162,7 +162,7 @@ public class TransactionBoundaryExtractor {
                 }
 
                 TransactionTemplate template = new TransactionTemplate();
-                template.setMethodSignature(className + "." + method.getNameAsString());
+                template.setMethodSignature(ParseUtils.methodKey(method));
                 template.setClassName(className);
                 template.setMethodName(method.getNameAsString());
                 template.setPropagation(propagation);
