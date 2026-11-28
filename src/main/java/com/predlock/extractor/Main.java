@@ -12,8 +12,10 @@ import com.predlock.extractor.phase5.DeadlockAnalyzerInputGenerator;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Entry point for the predlock-extractor static code analyzer.
@@ -48,7 +50,7 @@ public class Main {
                 System.out.println("Warning: Phase 1 returned empty results");
             }
         } catch (Exception e) {
-            System.err.println("Phase 1 failed: " + e.getMessage());
+            failPhase("Phase 1", e, outputPath);
             return;
         }
 
@@ -62,7 +64,7 @@ public class Main {
                 System.out.println("Warning: Phase 2 returned empty results");
             }
         } catch (Exception e) {
-            System.err.println("Phase 2 failed: " + e.getMessage());
+            failPhase("Phase 2", e, outputPath);
             return;
         }
 
@@ -77,7 +79,7 @@ public class Main {
                 System.out.println("Warning: Phase 3 returned empty results");
             }
         } catch (Exception e) {
-            System.err.println("Phase 3 failed: " + e.getMessage());
+            failPhase("Phase 3", e, outputPath);
             return;
         }
 
@@ -91,7 +93,7 @@ public class Main {
                 System.out.println("Warning: Phase 4 returned empty results");
             }
         } catch (Exception e) {
-            System.err.println("Phase 4 failed: " + e.getMessage());
+            failPhase("Phase 4", e, outputPath);
             return;
         }
 
@@ -101,7 +103,28 @@ public class Main {
             generator.generate(resolvedTransactions, 1, outputPath);
             System.out.println("Phase 5 done: deadlock-analyzer-input.json written");
         } catch (Exception e) {
-            System.err.println("Phase 5 failed: " + e.getMessage());
+            failPhase("Phase 5", e, outputPath);
         }
+    }
+
+    private static void failPhase(String phase, Exception error, String outputPath) {
+        System.err.println(phase + " failed: " + error.getMessage());
+        error.printStackTrace();
+
+        Set<Path> outputFiles = new LinkedHashSet<>();
+        try {
+            outputFiles.add(Path.of(outputPath));
+        } catch (Exception pathError) {
+            pathError.printStackTrace();
+        }
+        outputFiles.add(Path.of("/output/deadlock-analyzer-input.json"));
+        for (Path outputFile : outputFiles) {
+            try {
+                Files.deleteIfExists(outputFile);
+            } catch (Exception cleanupError) {
+                cleanupError.printStackTrace();
+            }
+        }
+        System.exit(1);
     }
 }

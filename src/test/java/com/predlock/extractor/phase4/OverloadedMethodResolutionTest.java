@@ -19,8 +19,34 @@ import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 
 class OverloadedMethodResolutionTest {
+
+    @Test
+    void unqualifiedLocalCallDoesNotBreakPhaseFour(@TempDir Path tempDir) throws Exception {
+        Files.writeString(tempDir.resolve("LocalCallService.java"), """
+            import org.springframework.stereotype.Service;
+            import org.springframework.transaction.annotation.Transactional;
+
+            @Service
+            public class LocalCallService {
+                @Transactional
+                public void process(String x) { save(x); }
+
+                private void save(String value) {}
+            }
+            """);
+
+        List<TransactionTemplate> templates =
+            new TransactionBoundaryExtractor().extract(tempDir.toString());
+        List<ResolvedTransaction> transactions = assertDoesNotThrow(() ->
+            new CallGraphPropagator().propagate(
+                templates, Map.of(), new EntityModel(), tempDir.toString()));
+
+        assertEquals(1, transactions.size());
+        assertEquals("LocalCallService.process(String)", transactions.get(0).getTransactionId());
+    }
 
     @Test
     void overloadedServiceAndDaoMethodsResolveToTheirOwnTables(@TempDir Path tempDir) throws Exception {

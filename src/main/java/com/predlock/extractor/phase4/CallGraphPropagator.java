@@ -233,7 +233,8 @@ public class CallGraphPropagator {
             for (ClassOrInterfaceDeclaration cls : cu.findAll(ClassOrInterfaceDeclaration.class)) {
                 for (MethodDeclaration method : cls.getMethods()) {
                     String fullKey = ParseUtils.methodKey(method);
-                    String nameKey = fullKey.substring(0, fullKey.indexOf('('));
+                    int open = fullKey.indexOf('(');
+                    String nameKey = open < 0 ? fullKey : fullKey.substring(0, open);
                     index.computeIfAbsent(nameKey, ignored -> new ArrayList<>()).add(fullKey);
                 }
             }
@@ -683,11 +684,12 @@ public class CallGraphPropagator {
 
                 List<String> sqlKeys = new ArrayList<>();
                 sqlKeys.add(target);
-                String targetType = target.substring(0, target.lastIndexOf('.'));
-                int targetOpen = target.indexOf('(', target.lastIndexOf('.'));
-                String targetName = target.substring(target.lastIndexOf('.') + 1,
+                int targetDot = target.lastIndexOf('.');
+                String targetType = targetDot < 0 ? "" : target.substring(0, targetDot);
+                int targetOpen = target.indexOf('(', targetDot < 0 ? 0 : targetDot + 1);
+                String targetName = target.substring(targetDot < 0 ? 0 : targetDot + 1,
                     targetOpen < 0 ? target.length() : targetOpen);
-                if (!sqlMap.containsKey(target) && !targetType.endsWith("Impl")) {
+                if (targetDot >= 0 && !sqlMap.containsKey(target) && !targetType.endsWith("Impl")) {
                     sqlKeys.addAll(resolveCallee(targetType + "Impl", targetName,
                         argumentTypes, methodNameIndex));
                 }
@@ -734,8 +736,10 @@ public class CallGraphPropagator {
                 }
 
                 if (callGraph.containsKey(target) && !visited.contains(target)) {
-                    int open = target.indexOf('(');
-                    String targetMethod = target.substring(target.lastIndexOf('.') + 1, open);
+                    int targetOpenParen = target.indexOf('(');
+                    int targetMethodStart = target.lastIndexOf('.') + 1;
+                    String targetMethod = target.substring(targetMethodStart,
+                        targetOpenParen < targetMethodStart ? target.length() : targetOpenParen);
                     if (OPAQUE_METHODS.contains(targetMethod)) continue;
                     walkCallGraph(target, callGraph, sqlMap, entityModel,
                         templateMap, rootTemplate, orderedStatements, callChain, visited,
