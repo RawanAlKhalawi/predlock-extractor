@@ -1,14 +1,35 @@
 package com.predlock.extractor.phase4;
 
-import com.github.javaparser.ParseProblemException;
-import com.github.javaparser.StaticJavaParser;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
 import com.github.javaparser.ast.body.FieldDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.body.Parameter;
 import com.github.javaparser.ast.body.VariableDeclarator;
-import com.github.javaparser.ast.expr.*;
+import com.github.javaparser.ast.expr.AnnotationExpr;
+import com.github.javaparser.ast.expr.AssignExpr;
+import com.github.javaparser.ast.expr.CastExpr;
+import com.github.javaparser.ast.expr.EnclosedExpr;
+import com.github.javaparser.ast.expr.Expression;
+import com.github.javaparser.ast.expr.FieldAccessExpr;
+import com.github.javaparser.ast.expr.MethodCallExpr;
+import com.github.javaparser.ast.expr.NameExpr;
+import com.github.javaparser.ast.expr.NullLiteralExpr;
+import com.github.javaparser.ast.expr.ObjectCreationExpr;
+import com.github.javaparser.ast.expr.ThisExpr;
+import com.github.javaparser.ast.expr.VariableDeclarationExpr;
 import com.github.javaparser.ast.stmt.ExpressionStmt;
 import com.github.javaparser.ast.stmt.Statement;
 import com.github.javaparser.ast.visitor.VoidVisitorAdapter;
@@ -20,9 +41,6 @@ import com.predlock.extractor.model.TransactionTemplate;
 import com.predlock.extractor.util.ParseUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-
-import java.io.File;
-import java.util.*;
 
 /**
  * Phase 4: Propagates SQL operations through the call graph into transaction boundaries.
@@ -66,6 +84,7 @@ public class CallGraphPropagator {
         Map<String, String>  saveFetchSources  = new HashMap<>();
         Map<String, String>  fieldToType       = new HashMap<>();
         Set<String>          newObjectVariables = new HashSet<>();
+        Map<String, Map<Integer, String>> freshEntityCallTables = new HashMap<>();
         Map<String, Integer> callSiteLines = new HashMap<>();
         Map<String, CallArguments> callArguments = new HashMap<>();
 
@@ -83,8 +102,8 @@ public class CallGraphPropagator {
         Map<String, List<String>> methodNameIndex = buildMethodNameIndex(compilationUnits);
         Map<String, List<String>> callGraph = buildCallGraph(
             compilationUnits, saveCallTypes, saveFetchSources,
-            fieldToType, newObjectVariables, callSiteLines,
-            callReceiverTypes, callArguments);
+            fieldToType, newObjectVariables, callSiteLines, entityModel,
+            freshEntityCallTables, callReceiverTypes, callArguments);
 
         Map<String, TransactionTemplate> templateMap = new HashMap<>();
         for (TransactionTemplate t : templates) {
@@ -105,7 +124,8 @@ public class CallGraphPropagator {
             walkCallGraph(template.getMethodSignature(), callGraph, sqlMap, entityModel,
                 templateMap, template, orderedStatements, callChain, visited,
                 saveCallTypes, saveFetchSources, fieldToType, newObjectVariables,
-                callSiteLines, callReceiverTypes, callArguments, methodNameIndex);
+                callSiteLines, callReceiverTypes, callArguments, methodNameIndex,
+                compilationUnits, freshEntityCallTables, new HashSet<>());
 
             List<SqlOperation> merged = mergeImplicitSetterUpdates(
                 orderedStatements, template.getMethodSignature());
@@ -142,6 +162,10 @@ public class CallGraphPropagator {
         "find", "get", "query", "search", "read", "stream", "count", "exists");
 
     private record CallArguments(List<String> staticTypes) {}
+
+    private boolean isSaveMethodName(String methodName) {
+        return SAVE_METHODS.contains(methodName) || methodName.startsWith("save");
+    }
 
     private List<String> resolveSignature(String signature, Map<String, List<String>> methodNameIndex) {
         int dot = signature.lastIndexOf('.');
@@ -248,6 +272,8 @@ public class CallGraphPropagator {
                                                      Map<String, String> fieldToType,
                                                      Set<String> newObjectVariables,
                                                      Map<String, Integer> callSiteLines,
+                                                     EntityModel entityModel,
+                                                     Map<String, Map<Integer, String>> freshEntityCallTables,
                                                      Map<String, String> callReceiverTypes,
                                                      Map<String, CallArguments> callArguments) {
         Map<String, List<String>> callGraph = new HashMap<>();
@@ -281,10 +307,31 @@ public class CallGraphPropagator {
                         String sig = ParseUtils.methodKey(method);
 
                         if (method.getBody().isPresent()) {
+                            Set<String> freshVariables = new HashSet<>();
                             for (VariableDeclarator vd : method.findAll(VariableDeclarator.class)) {
                                 if (vd.getInitializer().isPresent()
-                                    && vd.getInitializer().get() instanceof ObjectCreationExpr) {
+                                    && isFreshEntityInitializer(vd.getInitializer().get(), vd,
+                                        method, fieldTypes, entityModel, cus)) {
                                     newObjectVariables.add(sig + ":" + vd.getNameAsString());
+                                    freshVariables.add(vd.getNameAsString());
+                                }
+                            }
+                            for (MethodCallExpr call : method.findAll(MethodCallExpr.class)) {
+                                if (call.getArguments().isEmpty()) continue;
+                                Expression argument = call.getArgument(0);
+                                boolean freshArgument = argument instanceof ObjectCreationExpr
+                                    || (argument instanceof NameExpr name
+                                        && freshVariables.contains(name.getNameAsString()));
+                                if (freshArgument) {
+                                    int line = call.getBegin().map(position -> position.line).orElse(0);
+                                    String argumentType = resolveExpressionStaticType(
+                                        argument, method, fieldTypes);
+                                    String table = inferTableFromEntityType(argumentType, entityModel);
+                                    if (line > 0 && table != null) {
+                                        freshEntityCallTables
+                                            .computeIfAbsent(sig, ignored -> new HashMap<>())
+                                            .put(line, table);
+                                    }
                                 }
                             }
                         }
@@ -348,7 +395,8 @@ public class CallGraphPropagator {
                         callGraph.put(sig, calls);
 
                         if (method.getBody().isPresent()) {
-                            analyzeSaveCalls(method, sig, saveCallTypes, saveFetchSources, fieldTypes);
+                            analyzeSaveCalls(method, sig, saveCallTypes, saveFetchSources,
+                                fieldTypes, entityModel, cus);
                         }
                     }
                 }
@@ -360,12 +408,14 @@ public class CallGraphPropagator {
     private void analyzeSaveCalls(MethodDeclaration method, String methodSig,
                                   Map<String, String> saveCallTypes,
                                   Map<String, String> saveFetchSources,
-                                  Map<String, String> fieldTypes) {
+                                  Map<String, String> fieldTypes,
+                                  EntityModel entityModel,
+                                  List<CompilationUnit> compilationUnits) {
         List<Statement> statements     = method.getBody().get().getStatements();
         Set<String>     alreadySavedVars = new HashSet<>();
 
         List<MethodCallExpr> allSaveCalls = method.findAll(MethodCallExpr.class).stream()
-            .filter(mce -> SAVE_METHODS.contains(mce.getNameAsString()) && mce.getScope().isPresent())
+            .filter(mce -> isSaveMethodName(mce.getNameAsString()) && mce.getScope().isPresent())
             .sorted(Comparator.comparingInt(mce -> mce.getBegin().map(p -> p.line).orElse(0)))
             .toList();
 
@@ -387,7 +437,8 @@ public class CallGraphPropagator {
             if (argVarName != null && alreadySavedVars.contains(argVarName)) {
                 sqlType = "UPDATE";
             } else {
-                sqlType = determineSaveType(arg, statements, mce);
+                sqlType = determineSaveType(
+                    arg, statements, mce, fieldTypes, entityModel, compilationUnits);
             }
 
             if (argVarName != null) alreadySavedVars.add(argVarName);
@@ -484,15 +535,24 @@ public class CallGraphPropagator {
     }
 
     private String determineSaveType(Expression arg, List<Statement> statements,
-                                     MethodCallExpr saveCall) {
+                                     MethodCallExpr saveCall,
+                                     Map<String, String> fieldTypes,
+                                     EntityModel entityModel,
+                                     List<CompilationUnit> compilationUnits) {
         if (arg instanceof ObjectCreationExpr) return "INSERT";
-        if (arg instanceof NameExpr nameExpr)  return traceVariableOrigin(nameExpr.getNameAsString(), statements, saveCall);
+        if (arg instanceof NameExpr nameExpr) {
+            return traceVariableOrigin(nameExpr.getNameAsString(), statements, saveCall,
+                fieldTypes, entityModel, compilationUnits);
+        }
         if (arg instanceof MethodCallExpr)     return "UPDATE";
         return "UPDATE";
     }
 
     private String traceVariableOrigin(String varName, List<Statement> statements,
-                                       MethodCallExpr saveCall) {
+                                       MethodCallExpr saveCall,
+                                       Map<String, String> fieldTypes,
+                                       EntityModel entityModel,
+                                       List<CompilationUnit> compilationUnits) {
         int saveLineNo = saveCall.getBegin().map(p -> p.line).orElse(Integer.MAX_VALUE);
 
         // Walk ALL VariableDeclarators in the enclosing method (not just top-level
@@ -513,7 +573,8 @@ public class CallGraphPropagator {
                 }
             }
             if (best != null) {
-                return classifyInitializer(best.getInitializer().get());
+                return classifyInitializer(best.getInitializer().get(), best.getType().asString(),
+                    enclosing, fieldTypes, entityModel, compilationUnits);
             }
 
             // Also walk all assignments in the method body. Pick the latest one
@@ -529,7 +590,9 @@ public class CallGraphPropagator {
                 }
             }
             if (bestAssign != null && bestAssignLine > bestLine) {
-                return classifyInitializer(bestAssign.getValue());
+                return classifyInitializer(bestAssign.getValue(),
+                    declaredVariableType(varName, enclosing), enclosing, fieldTypes,
+                    entityModel, compilationUnits);
             }
 
             // Method parameters fall through to UPDATE (entity passed in).
@@ -541,15 +604,94 @@ public class CallGraphPropagator {
         return "UPDATE";
     }
 
-    private String classifyInitializer(Expression init) {
+    private String classifyInitializer(Expression init, String declaredType,
+                                        MethodDeclaration enclosingMethod,
+                                        Map<String, String> fieldTypes,
+                                        EntityModel entityModel,
+                                        List<CompilationUnit> compilationUnits) {
         if (init instanceof ObjectCreationExpr) return "INSERT";
         if (init instanceof MethodCallExpr mce) {
+            if (isFreshFactoryCall(mce, declaredType,
+                resolveReceiverStaticType(mce, enclosingMethod, fieldTypes),
+                entityModel, compilationUnits)) {
+                return "INSERT";
+            }
             if (isFindMethod(mce.getNameAsString())) return "UPDATE";
             if (mce.getScope().isPresent() && mce.getScope().get() instanceof MethodCallExpr inner) {
                 if (isFindMethod(inner.getNameAsString())) return "UPDATE";
             }
         }
         return "UPDATE";
+    }
+
+    private String declaredVariableType(String variableName, MethodDeclaration method) {
+        return method.findAll(VariableDeclarator.class).stream()
+            .filter(variable -> variable.getNameAsString().equals(variableName))
+            .map(variable -> variable.getType().asString())
+            .findFirst()
+            .orElseGet(() -> method.getParameterByName(variableName)
+                .map(parameter -> parameter.getType().asString()).orElse(null));
+    }
+
+    private boolean isFreshEntityInitializer(Expression initializer, VariableDeclarator variable,
+                                             MethodDeclaration enclosingMethod,
+                                             Map<String, String> fieldTypes,
+                                             EntityModel entityModel,
+                                             List<CompilationUnit> compilationUnits) {
+        if (initializer instanceof ObjectCreationExpr) return true;
+        if (!(initializer instanceof MethodCallExpr methodCall)) return false;
+        return isFreshFactoryCall(methodCall, variable.getType().asString(),
+            resolveReceiverStaticType(methodCall, enclosingMethod, fieldTypes),
+            entityModel, compilationUnits);
+    }
+
+    private boolean isFreshFactoryCall(MethodCallExpr methodCall, String declaredType,
+                                       String receiverType,
+                                       EntityModel entityModel,
+                                       List<CompilationUnit> compilationUnits) {
+        String methodName = methodCall.getNameAsString();
+        if (methodName.equals("createEntityInstance")) return true;
+        if (!methodName.startsWith("create")) return false;
+
+        if (isEntityType(declaredType, entityModel)) return true;
+        if (receiverType == null) return false;
+        return compilationUnits.stream()
+            .flatMap(unit -> unit.findAll(ClassOrInterfaceDeclaration.class).stream())
+            .filter(declaration -> declaration.getNameAsString().equals(receiverType))
+            .flatMap(declaration -> declaration.getMethods().stream())
+            .filter(declaration -> declaration.getNameAsString().equals(methodName))
+            .anyMatch(declaration -> isEntityType(declaration.getType().asString(), entityModel));
+    }
+
+    private boolean isEntityType(String typeName, EntityModel entityModel) {
+        if (typeName == null) return false;
+        String simpleType = typeName;
+        int dot = simpleType.lastIndexOf('.');
+        if (dot >= 0) simpleType = simpleType.substring(dot + 1);
+        int generic = simpleType.indexOf('<');
+        if (generic >= 0) simpleType = simpleType.substring(0, generic);
+        if (entityModel.getEntityToTable().containsKey(simpleType)
+            || entityModel.getEntityToTable().containsKey(simpleType + "Impl")) return true;
+        return simpleType.endsWith("Impl")
+            && entityModel.getEntityToTable().containsKey(
+                simpleType.substring(0, simpleType.length() - "Impl".length()));
+    }
+
+    private String inferTableFromEntityType(String typeName, EntityModel entityModel) {
+        if (typeName == null) return null;
+        String simpleType = typeName;
+        int dot = simpleType.lastIndexOf('.');
+        if (dot >= 0) simpleType = simpleType.substring(dot + 1);
+        int generic = simpleType.indexOf('<');
+        if (generic >= 0) simpleType = simpleType.substring(0, generic);
+        String table = entityModel.getEntityToTable().get(simpleType);
+        if (table != null) return table;
+        if (simpleType.endsWith("Impl")) {
+            table = entityModel.getEntityToTable().get(
+                simpleType.substring(0, simpleType.length() - "Impl".length()));
+            if (table != null) return table;
+        }
+        return entityModel.getEntityToTable().get(simpleType + "Impl");
     }
 
     private boolean isSetterOnNewObject(String calledMethod, String callerMethodSig,
@@ -585,14 +727,40 @@ public class CallGraphPropagator {
                                Map<String, Integer> callSiteLines,
                                Map<String, String> callReceiverTypes,
                                Map<String, CallArguments> callArguments,
-                               Map<String, List<String>> methodNameIndex) {
+                               Map<String, List<String>> methodNameIndex,
+                               List<CompilationUnit> compilationUnits,
+                               Map<String, Map<Integer, String>> freshEntityCallTables,
+                               Set<String> freshEntityTables) {
         if (visited.contains(methodSig)) return;
         visited.add(methodSig);
         callChain.add(methodSig);
 
         for (String key : resolveSignature(methodSig, methodNameIndex)) {
             List<SqlOperation> ops = sqlMap.get(key);
-            if (ops != null) orderedStatements.addAll(ops);
+            if (ops != null) {
+                Map<Integer, String> freshCallTables =
+                    freshEntityCallTables.getOrDefault(key, Map.of());
+                Set<String> insertedTables = new HashSet<>();
+                for (SqlOperation op : ops) {
+                    String freshTable = freshCallTables.get(op.getLineNumber());
+                    if (freshTable != null
+                        && op.getRawSql() != null
+                        && op.getRawSql().contains("(via em.merge")
+                        && op.getTables() != null
+                        && op.getTables().contains(freshTable)) {
+                        if (!freshEntityTables.contains(freshTable)
+                            && insertedTables.add(freshTable)) {
+                            orderedStatements.add(new SqlOperation(
+                                "INSERT", "INSERT INTO " + freshTable + " VALUES (?)",
+                                List.of(freshTable), null, methodSig, op.getLineNumber()));
+                        }
+                        continue;
+                    }
+                    if (!isMergeOperationForFreshTable(op, freshEntityTables)) {
+                        orderedStatements.add(op);
+                    }
+                }
+            }
         }
 
         List<String> calledMethods = new ArrayList<>();
@@ -650,16 +818,28 @@ public class CallGraphPropagator {
             }
 
             int dotIdx = calledMethod.lastIndexOf('.');
-            if (dotIdx > 0 && SAVE_METHODS.contains(calledMethod.substring(dotIdx + 1))) {
+            if (dotIdx > 0 && isSaveMethodName(calledMethod.substring(dotIdx + 1))) {
                 String scopePart = calledMethod.substring(0, dotIdx);
                 if (!typeNames.contains(scopePart)) {
                     walkSaveOccurrence.merge(calledMethod, 1, Integer::sum);
                 }
             }
-
+            int saveOccurrence = walkSaveOccurrence.getOrDefault(calledMethod, 0);
+            String configuredSaveType = saveCallType(
+                calledMethod, methodSig, saveCallTypes, saveOccurrence);
+            Set<String> callFreshTables = new HashSet<>(freshEntityTables);
+            if ("INSERT".equals(configuredSaveType) && dotIdx > 0) {
+                String freshTable = inferTableFromRepo(
+                    calledMethod.substring(0, dotIdx), entityModel, fieldToType);
+                if (freshTable != null) callFreshTables.add(freshTable);
+            }
             int callSiteLine = callSiteLines.getOrDefault(
                 methodSig + "|" + calledMethod + "#" + callOcc,
                 callSiteLines.getOrDefault(methodSig + "|" + calledMethod, 0));
+            String freshCallTable = freshEntityCallTables
+                .getOrDefault(methodSig, Map.of()).get(callSiteLine);
+            if (freshCallTable != null) callFreshTables.add(freshCallTable);
+            Set<String> insertedFreshTablesForCall = new HashSet<>();
 
             if (!isSetterOnNewObject(calledMethod, methodSig, newObjectVariables)) {
                 int sizeBefore = orderedStatements.size();
@@ -700,6 +880,18 @@ public class CallGraphPropagator {
                     if (calledOps == null) continue;
                     foundOps = true;
                     for (SqlOperation op : calledOps) {
+                        if (isMergeOperationForFreshTable(op, callFreshTables)) {
+                            if (freshCallTable != null
+                                && !freshEntityTables.contains(freshCallTable)
+                                && op.getTables().contains(freshCallTable)
+                                && insertedFreshTablesForCall.add(freshCallTable)) {
+                                orderedStatements.add(new SqlOperation(
+                                    "INSERT",
+                                    "INSERT INTO " + freshCallTable + " VALUES (?)",
+                                    List.of(freshCallTable), null, calledMethod, callSiteLine));
+                            }
+                            continue;
+                        }
                         int effectiveLine = callSiteLine > 0 ? callSiteLine : op.getLineNumber();
                         orderedStatements.add(new SqlOperation(
                             op.getType(), op.getRawSql(), op.getTables(),
@@ -726,12 +918,12 @@ public class CallGraphPropagator {
                     String sScope = sDot > 0 ? calledMethod.substring(0, sDot) : "";
                     String sMethod = sDot > 0 ? calledMethod.substring(sDot + 1) : calledMethod;
                     boolean overloadedCall = isOverloaded(target, methodNameIndex);
-                    if (!(SAVE_METHODS.contains(sMethod) && typeNames.contains(sScope))
+                    if (!(isSaveMethodName(sMethod) && typeNames.contains(sScope))
                         && !(overloadedCall && sqlMap.containsKey(target))) {
-                        int saveOcc = walkSaveOccurrence.getOrDefault(calledMethod, 0);
                         inferSaveType(calledMethod, methodSig, saveCallTypes, saveFetchSources,
-                            entityModel, orderedStatements, sqlMap, fieldToType, saveOcc,
-                            callSiteLine, callSiteLines, methodNameIndex);
+                            entityModel, orderedStatements, sqlMap, fieldToType, saveOccurrence,
+                            callSiteLine, callSiteLines, methodNameIndex,
+                            isFreshSaveForTable(calledMethod, callFreshTables, entityModel, fieldToType));
                     }
                 }
 
@@ -744,10 +936,38 @@ public class CallGraphPropagator {
                     walkCallGraph(target, callGraph, sqlMap, entityModel,
                         templateMap, rootTemplate, orderedStatements, callChain, visited,
                         saveCallTypes, saveFetchSources, fieldToType, newObjectVariables,
-                        callSiteLines, callReceiverTypes, callArguments, methodNameIndex);
+                        callSiteLines, callReceiverTypes, callArguments, methodNameIndex,
+                        compilationUnits, freshEntityCallTables, callFreshTables);
                 }
             }
         }
+    }
+
+    private String saveCallType(String calledMethod, String callerMethodSig,
+                                Map<String, String> saveCallTypes, int occurrence) {
+        String type = occurrence > 0
+            ? saveCallTypes.get(callerMethodSig + ":" + calledMethod + "#" + occurrence)
+            : null;
+        if (type == null) type = saveCallTypes.get(callerMethodSig + ":" + calledMethod);
+        if (type == null) type = saveCallTypes.get(calledMethod);
+        return type;
+    }
+
+    private boolean isFreshSaveForTable(String calledMethod, Set<String> freshTables,
+                                        EntityModel entityModel,
+                                        Map<String, String> fieldToType) {
+        int dot = calledMethod.lastIndexOf('.');
+        if (dot < 0 || !isSaveMethodName(calledMethod.substring(dot + 1))) return false;
+        String table = inferTableFromRepo(calledMethod.substring(0, dot), entityModel, fieldToType);
+        return table != null && freshTables.contains(table);
+    }
+
+    private boolean isMergeOperationForFreshTable(SqlOperation operation, Set<String> freshTables) {
+        return freshTables != null
+            && operation.getRawSql() != null
+            && operation.getRawSql().contains("(via em.merge")
+            && operation.getTables() != null
+            && operation.getTables().stream().anyMatch(freshTables::contains);
     }
 
 
@@ -811,17 +1031,17 @@ public class CallGraphPropagator {
                                int occurrence,
                                int callSiteLine,
                                Map<String, Integer> callSiteLines,
-                               Map<String, List<String>> methodNameIndex) {
+                               Map<String, List<String>> methodNameIndex,
+                               boolean forceInsert) {
         int dotIdx = calledMethod.lastIndexOf('.');
         if (dotIdx < 0) return;
         String methodName = calledMethod.substring(dotIdx + 1);
-        if (!SAVE_METHODS.contains(methodName)) return;
+        if (!isSaveMethodName(methodName)) return;
 
         String occKey = calledMethod + "#" + occurrence;
-        String type = saveCallTypes.get(callerMethodSig + ":" + occKey);
-        if (type == null) type = saveCallTypes.get(callerMethodSig + ":" + calledMethod);
-        if (type == null) type = saveCallTypes.get(calledMethod);
+        String type = saveCallType(calledMethod, callerMethodSig, saveCallTypes, occurrence);
         if (type == null) return;
+        if (forceInsert) type = "INSERT";
 
         if ("UPDATE".equals(type) && callSiteLine > 0) {
             for (SqlOperation op : orderedStatements) {

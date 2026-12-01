@@ -1,12 +1,33 @@
 package com.predlock.extractor.phase3;
 
-import com.github.javaparser.ParseProblemException;
-import com.github.javaparser.StaticJavaParser;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.body.VariableDeclarator;
-import com.github.javaparser.ast.expr.*;
+import com.github.javaparser.ast.expr.AnnotationExpr;
+import com.github.javaparser.ast.expr.ArrayInitializerExpr;
+import com.github.javaparser.ast.expr.ClassExpr;
+import com.github.javaparser.ast.expr.Expression;
+import com.github.javaparser.ast.expr.FieldAccessExpr;
+import com.github.javaparser.ast.expr.MemberValuePair;
+import com.github.javaparser.ast.expr.MethodCallExpr;
+import com.github.javaparser.ast.expr.NameExpr;
+import com.github.javaparser.ast.expr.NormalAnnotationExpr;
+import com.github.javaparser.ast.expr.SingleMemberAnnotationExpr;
+import com.github.javaparser.ast.expr.StringLiteralExpr;
+import com.github.javaparser.ast.expr.SuperExpr;
+import com.github.javaparser.ast.expr.ThisExpr;
 import com.github.javaparser.ast.type.ClassOrInterfaceType;
 import com.github.javaparser.ast.type.Type;
 import com.github.javaparser.ast.visitor.VoidVisitorAdapter;
@@ -29,12 +50,6 @@ import org.springframework.asm.Opcodes;
 import org.springframework.data.mapping.PropertyPath;
 import org.springframework.data.repository.query.parser.Part;
 import org.springframework.data.repository.query.parser.PartTree;
-
-import java.io.File;
-import java.util.*;
-import java.util.stream.Collectors;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * Phase 3: Collects SQL queries from Spring Data repositories, {@code @Query} annotations,
@@ -411,7 +426,9 @@ public class SqlQueryCollector {
                         // analyzer's hold-and-wait check. We therefore emit BOTH
                         // statements for merge, while persist/remove/find stay as a
                         // single statement (their runtime semantics are single-op).
-                        if (EM_LIFECYCLE_METHODS.containsKey(callName) && !call.getArguments().isEmpty()) {
+                        if (EM_LIFECYCLE_METHODS.containsKey(callName)
+                            && isEntityManagerLifecycleCall(call, method, cls)
+                            && !call.getArguments().isEmpty()) {
                             String sqlType  = EM_LIFECYCLE_METHODS.get(callName);
                             Expression arg0 = call.getArgument(0);
                             String entityHint = guessEntityName(arg0, method, cls);
@@ -462,6 +479,38 @@ public class SqlQueryCollector {
                     });
                 }
             }
+        }
+
+        private boolean isEntityManagerLifecycleCall(MethodCallExpr call,
+                                                     MethodDeclaration method,
+                                                     ClassOrInterfaceDeclaration cls) {
+            if (call.getScope().isEmpty()) return false;
+
+            Expression scope = call.getScope().get();
+            if (scope instanceof ThisExpr || scope instanceof SuperExpr) return false;
+
+            String scopeName = null;
+            if (scope instanceof NameExpr nameExpr) {
+                scopeName = nameExpr.getNameAsString();
+            } else if (scope instanceof FieldAccessExpr fieldAccess) {
+                scopeName = fieldAccess.getNameAsString();
+                if (!(fieldAccess.getScope() instanceof ThisExpr)) return false;
+            }
+            if (scopeName == null) return false;
+            if (scopeName.equals("em") || scopeName.equals("entityManager")) return true;
+
+            String resolvedScopeName = scopeName;
+            boolean localEntityManager = method.findAll(VariableDeclarator.class).stream()
+                .filter(variable -> variable.getNameAsString().equals(resolvedScopeName))
+                .anyMatch(variable ->
+                    ParseUtils.simpleErasedTypeName(variable.getType()).equals("EntityManager"));
+            if (localEntityManager) return true;
+
+            return cls.getFields().stream()
+                .flatMap(field -> field.getVariables().stream())
+                .filter(variable -> variable.getNameAsString().equals(resolvedScopeName))
+                .anyMatch(variable ->
+                    ParseUtils.simpleErasedTypeName(variable.getType()).equals("EntityManager"));
         }
 
         // -----------------------------------------------------------------
