@@ -102,6 +102,7 @@ public class CallGraphPropagator {
         List<CompilationUnit> compilationUnits = projectPath == null
             ? List.of() : ParseUtils.parseFromDir(projectPath);
         Map<String, List<String>> methodNameIndex = buildMethodNameIndex(compilationUnits);
+        Map<String, String> classSuperTypes = buildClassSuperTypes(compilationUnits);
         Map<String, List<String>> callGraph = buildCallGraph(
             compilationUnits, saveCallTypes, saveFetchSources,
             fieldToType, newObjectVariables, callSiteLines, entityModel,
@@ -127,7 +128,7 @@ public class CallGraphPropagator {
                 templateMap, template, orderedStatements, callChain, visited,
                 saveCallTypes, saveFetchSources, fieldToType, newObjectVariables,
                 callSiteLines, callReceiverTypes, callArguments, methodNameIndex,
-                compilationUnits, freshEntityCallTables, new HashSet<>());
+                compilationUnits, freshEntityCallTables, classSuperTypes, new HashSet<>());
 
             List<SqlOperation> merged = mergeImplicitSetterUpdates(
                 orderedStatements, template.getMethodSignature());
@@ -268,6 +269,52 @@ public class CallGraphPropagator {
         return index;
     }
 
+    private Map<String, String> buildClassSuperTypes(List<CompilationUnit> cus) {
+        Map<String, String> superTypes = new HashMap<>();
+        for (CompilationUnit cu : cus) {
+            for (ClassOrInterfaceDeclaration declaration :
+                cu.findAll(ClassOrInterfaceDeclaration.class)) {
+                if (!declaration.getExtendedTypes().isEmpty()) {
+                    superTypes.put(declaration.getNameAsString(),
+                        declaration.getExtendedTypes(0).getNameAsString());
+                }
+            }
+        }
+        return superTypes;
+    }
+
+    private Map<String, String> fieldTypesForMethod(String methodSig,
+                                                    Map<String, String> fieldTypeIndex,
+                                                    Map<String, String> classSuperTypes) {
+        Map<String, String> scopedTypes = new HashMap<>();
+        fieldTypeIndex.forEach((key, value) -> {
+            if (!key.contains(".")) scopedTypes.put(key, value);
+        });
+
+        int methodDot = methodSig.lastIndexOf('.');
+        if (methodDot < 0) return scopedTypes;
+
+        String className = methodSig.substring(0, methodDot);
+        int classDot = className.lastIndexOf('.');
+        if (classDot >= 0) className = className.substring(classDot + 1);
+        Set<String> visitedClasses = new HashSet<>();
+        while (className != null && visitedClasses.add(className)) {
+            String currentClass = className;
+            fieldTypeIndex.forEach((key, value) -> {
+                String prefix = currentClass + ".";
+                if (key.startsWith(prefix)) {
+                    scopedTypes.putIfAbsent(key.substring(prefix.length()), value);
+                }
+            });
+            className = classSuperTypes.get(className);
+            if (className != null) {
+                int parentDot = className.lastIndexOf('.');
+                if (parentDot >= 0) className = className.substring(parentDot + 1);
+            }
+        }
+        return scopedTypes;
+    }
+
     private Map<String, List<String>> buildCallGraph(List<CompilationUnit> cus,
                                                      Map<String, String> saveCallTypes,
                                                      Map<String, String> saveFetchSources,
@@ -279,6 +326,28 @@ public class CallGraphPropagator {
                                                      Map<String, String> callReceiverTypes,
                                                      Map<String, CallArguments> callArguments) {
         Map<String, List<String>> callGraph = new HashMap<>();
+        Map<String, Map<String, String>> typesByFieldName = new HashMap<>();
+        for (CompilationUnit cu : cus) {
+            for (ClassOrInterfaceDeclaration declaration :
+                cu.findAll(ClassOrInterfaceDeclaration.class)) {
+                for (FieldDeclaration field : declaration.getFields()) {
+                    for (VariableDeclarator variable : field.getVariables()) {
+                        String fieldType = ParseUtils.simpleErasedTypeName(field.getElementType());
+                        fieldToType.put(declaration.getNameAsString() + "."
+                            + variable.getNameAsString(), fieldType);
+                        typesByFieldName.computeIfAbsent(variable.getNameAsString(),
+                            ignored -> new HashMap<>())
+                            .put(declaration.getNameAsString(), fieldType);
+                    }
+                }
+            }
+        }
+        typesByFieldName.forEach((fieldName, owners) -> {
+            if (owners.size() == 1) {
+                fieldToType.put(fieldName, owners.values().iterator().next());
+            }
+        });
+
         Set<String> directSuperclasses = new HashSet<>();
         for (CompilationUnit cu : cus) {
             for (ClassOrInterfaceDeclaration declaration :
@@ -311,8 +380,6 @@ public class CallGraphPropagator {
                                 ParseUtils.simpleErasedTypeName(field.getElementType()));
                         }
                     }
-
-                    fieldToType.putAll(fieldTypes);
 
                     for (MethodDeclaration method : cls.getMethods()) {
                         String sig = ParseUtils.methodKey(method);
@@ -750,10 +817,13 @@ public class CallGraphPropagator {
                                Map<String, List<String>> methodNameIndex,
                                List<CompilationUnit> compilationUnits,
                                Map<String, Map<Integer, String>> freshEntityCallTables,
+                               Map<String, String> classSuperTypes,
                                Set<String> freshEntityTables) {
         if (visited.contains(methodSig)) return;
         visited.add(methodSig);
         callChain.add(methodSig);
+        Map<String, String> scopedFieldToType = fieldTypesForMethod(
+            methodSig, fieldToType, classSuperTypes);
 
         for (String key : resolveSignature(methodSig, methodNameIndex)) {
             List<SqlOperation> ops = sqlMap.get(key);
@@ -798,7 +868,7 @@ public class CallGraphPropagator {
             }
         }
 
-        Set<String>          typeNames          = new HashSet<>(fieldToType.values());
+        Set<String>          typeNames          = new HashSet<>(scopedFieldToType.values());
         Map<String, Integer> walkSaveOccurrence = new HashMap<>();
         Map<String, Integer> walkCallOccurrence = new HashMap<>();
 
@@ -815,13 +885,13 @@ public class CallGraphPropagator {
             String rawScope = rawDot > 0 ? calledMethod.substring(0, rawDot) : "";
             String methodName = rawDot > 0 ? calledMethod.substring(rawDot + 1) : calledMethod;
             String typeName = receiverType != null ? receiverType
-                : fieldToType.getOrDefault(rawScope, rawScope);
+                : scopedFieldToType.getOrDefault(rawScope, rawScope);
             List<String> targets = resolveCallee(typeName, methodName, argumentTypes, methodNameIndex);
             if (targets.isEmpty()) {
                 targets = new ArrayList<>();
                 targets.add(calledMethod);
                 if (!rawScope.isEmpty()) {
-                    String resolvedType = fieldToType.get(rawScope);
+                    String resolvedType = scopedFieldToType.get(rawScope);
                     if (resolvedType != null) {
                         targets.add(resolvedType + "." + methodName);
                         if (!resolvedType.endsWith("Impl")) {
@@ -850,7 +920,7 @@ public class CallGraphPropagator {
             Set<String> callFreshTables = new HashSet<>(freshEntityTables);
             if ("INSERT".equals(configuredSaveType) && dotIdx > 0) {
                 String freshTable = inferTableFromRepo(
-                    calledMethod.substring(0, dotIdx), entityModel, fieldToType);
+                    calledMethod.substring(0, dotIdx), entityModel, scopedFieldToType);
                 if (freshTable != null) callFreshTables.add(freshTable);
             }
             int callSiteLine = callSiteLines.getOrDefault(
@@ -922,8 +992,8 @@ public class CallGraphPropagator {
 
                 if (!foundOps && callSiteLine > 0
                     && isFindMethodCall(calledMethod)
-                    && isRepositoryCall(calledMethod, fieldToType)) {
-                    String tableName = inferTableFromCall(calledMethod, entityModel, fieldToType);
+                    && isRepositoryCall(calledMethod, scopedFieldToType)) {
+                    String tableName = inferTableFromCall(calledMethod, entityModel, scopedFieldToType);
                     if (tableName != null) {
                         orderedStatements.add(new SqlOperation(
                             "SELECT",
@@ -937,13 +1007,17 @@ public class CallGraphPropagator {
                     int sDot = calledMethod.lastIndexOf('.');
                     String sScope = sDot > 0 ? calledMethod.substring(0, sDot) : "";
                     String sMethod = sDot > 0 ? calledMethod.substring(sDot + 1) : calledMethod;
+                    String resolvedScopeType =
+                        scopedFieldToType.getOrDefault(sScope, sScope);
                     boolean overloadedCall = isOverloaded(target, methodNameIndex);
-                    if (!(isSaveMethodName(sMethod) && typeNames.contains(sScope))
+                    if (!(isSaveMethodName(sMethod) && typeNames.contains(resolvedScopeType)
+                            && foundOps)
                         && !(overloadedCall && sqlMap.containsKey(target))) {
                         inferSaveType(calledMethod, methodSig, saveCallTypes, saveFetchSources,
-                            entityModel, orderedStatements, sqlMap, fieldToType, saveOccurrence,
+                            entityModel, orderedStatements, sqlMap, scopedFieldToType, saveOccurrence,
                             callSiteLine, callSiteLines, methodNameIndex,
-                            isFreshSaveForTable(calledMethod, callFreshTables, entityModel, fieldToType));
+                            isFreshSaveForTable(calledMethod, callFreshTables, entityModel,
+                                scopedFieldToType));
                     }
                 }
 
@@ -957,7 +1031,7 @@ public class CallGraphPropagator {
                         templateMap, rootTemplate, orderedStatements, callChain, visited,
                         saveCallTypes, saveFetchSources, fieldToType, newObjectVariables,
                         callSiteLines, callReceiverTypes, callArguments, methodNameIndex,
-                        compilationUnits, freshEntityCallTables, callFreshTables);
+                        compilationUnits, freshEntityCallTables, classSuperTypes, callFreshTables);
                 }
             }
         }

@@ -1,3 +1,3 @@
 #!/bin/bash
-docker build --no-cache -t rawanalkhalawi/predlock-extractor:v1.3 .
-docker push rawanalkhalawi/predlock-extractor:v1.3
+docker build --no-cache -t rawanalkhalawi/predlock-extractor:v1.4 .
+docker push rawanalkhalawi/predlock-extractor:v1.4
