@@ -28,10 +28,12 @@ import com.github.javaparser.ast.expr.MethodCallExpr;
 import com.github.javaparser.ast.expr.NameExpr;
 import com.github.javaparser.ast.expr.NullLiteralExpr;
 import com.github.javaparser.ast.expr.ObjectCreationExpr;
+import com.github.javaparser.ast.expr.SuperExpr;
 import com.github.javaparser.ast.expr.ThisExpr;
 import com.github.javaparser.ast.expr.VariableDeclarationExpr;
 import com.github.javaparser.ast.stmt.ExpressionStmt;
 import com.github.javaparser.ast.stmt.Statement;
+import com.github.javaparser.ast.type.ClassOrInterfaceType;
 import com.github.javaparser.ast.visitor.VoidVisitorAdapter;
 import com.predlock.extractor.model.EntityModel;
 import com.predlock.extractor.model.RelationshipInfo;
@@ -277,12 +279,22 @@ public class CallGraphPropagator {
                                                      Map<String, String> callReceiverTypes,
                                                      Map<String, CallArguments> callArguments) {
         Map<String, List<String>> callGraph = new HashMap<>();
+        Set<String> directSuperclasses = new HashSet<>();
+        for (CompilationUnit cu : cus) {
+            for (ClassOrInterfaceDeclaration declaration :
+                cu.findAll(ClassOrInterfaceDeclaration.class)) {
+                for (ClassOrInterfaceType parent : declaration.getExtendedTypes()) {
+                    directSuperclasses.add(parent.getNameAsString());
+                }
+            }
+        }
         for (CompilationUnit cu : cus) {
             cu.accept(new VoidVisitorAdapter<Void>() {
                 @Override
                 public void visit(ClassOrInterfaceDeclaration cls, Void arg) {
                     super.visit(cls, arg);
 
+                    String className = cls.getNameAsString();
                     boolean isServiceClass = false;
                     for (AnnotationExpr a : cls.getAnnotations()) {
                         if (SERVICE_ANNOTS.contains(a.getNameAsString())) {
@@ -290,7 +302,7 @@ public class CallGraphPropagator {
                             break;
                         }
                     }
-                    if (!isServiceClass) return;
+                    if (!isServiceClass && !directSuperclasses.contains(className)) return;
 
                     Map<String, String> fieldTypes = new HashMap<>();
                     for (FieldDeclaration field : cls.getFields()) {
@@ -300,7 +312,6 @@ public class CallGraphPropagator {
                         }
                     }
 
-                    String className = cls.getNameAsString();
                     fieldToType.putAll(fieldTypes);
 
                     for (MethodDeclaration method : cls.getMethods()) {
@@ -356,7 +367,16 @@ public class CallGraphPropagator {
                                 .toList();
 
                             String callStr;
-                            if (mce.getScope().isPresent()) {
+                            if (mce.getScope().isPresent()
+                                && mce.getScope().get() instanceof SuperExpr) {
+                                String parentType = cls.getExtendedTypes().isEmpty()
+                                    ? null : cls.getExtendedTypes(0).getNameAsString();
+                                if (parentType == null) {
+                                    callStr = mce.getNameAsString();
+                                } else {
+                                    callStr = parentType + "." + mce.getNameAsString();
+                                }
+                            } else if (mce.getScope().isPresent()) {
                                 String scopeName = mce.getScope().get().toString();
                                 callStr = scopeName + "." + mce.getNameAsString();
 
@@ -1177,7 +1197,15 @@ public class CallGraphPropagator {
 
     private String inferTableFromRepo(String repoName, EntityModel entityModel,
                                       Map<String, String> fieldToType) {
+        if (repoName == null || repoName.equals("super") || repoName.equals("this")
+            || repoName.startsWith("super.") || repoName.startsWith("this.")) {
+            return null;
+        }
         String typeName = fieldToType.getOrDefault(repoName, repoName);
+        if (!fieldToType.containsKey(repoName)
+            && (typeName.isEmpty() || !Character.isUpperCase(typeName.charAt(0)))) {
+            return null;
+        }
 
         for (String suffix : NON_REPO_SUFFIXES) {
             if (typeName.endsWith(suffix)) {

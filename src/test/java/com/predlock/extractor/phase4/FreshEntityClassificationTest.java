@@ -1,6 +1,7 @@
 package com.predlock.extractor.phase4;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -150,6 +151,76 @@ class FreshEntityClassificationTest {
         assertEquals(List.of("INSERT"),
             operations.stream().map(SqlOperation::getType).toList());
         assertEquals(List.of("tokens"), operations.get(0).getTables());
+    }
+
+    @Test
+    void getSessionPersistProducesInsert(@TempDir Path tempDir) throws Exception {
+        write(tempDir, "OrderService.java", """
+            import org.hibernate.Session;
+            import org.springframework.stereotype.Service;
+            import org.springframework.transaction.annotation.Transactional;
+
+            @Service
+            public class OrderService {
+                private Session getSession() { return null; }
+
+                @Transactional
+                public void process(Order order) {
+                    getSession().persist(order);
+                }
+            }
+            """);
+
+        List<SqlOperation> operations = resolve(tempDir, "Order", "orders", "Order.a");
+
+        assertEquals(List.of("INSERT"),
+            operations.stream().map(SqlOperation::getType).toList());
+        assertEquals(List.of("orders"), operations.get(0).getTables());
+    }
+
+    @Test
+    void superSavePropagatesParentOperationsWithoutSuperTable(@TempDir Path tempDir)
+        throws Exception {
+        write(tempDir, "BaseService.java", """
+            public class BaseService {
+                private OrderDao dao;
+
+                public void save(Order order) {
+                    dao.findAll();
+                }
+            }
+            """);
+        write(tempDir, "OrderDao.java", """
+            import java.util.List;
+            import org.springframework.data.jpa.repository.Query;
+            import org.springframework.stereotype.Repository;
+
+            @Repository
+            public interface OrderDao {
+                @Query(value = "SELECT * FROM orders", nativeQuery = true)
+                List<Order> findAll();
+            }
+            """);
+        write(tempDir, "OrderService.java", """
+            import org.springframework.stereotype.Service;
+            import org.springframework.transaction.annotation.Transactional;
+
+            @Service
+            public class OrderService extends BaseService {
+                @Transactional
+                public void process(Order order) {
+                    super.save(order);
+                }
+            }
+            """);
+
+        List<SqlOperation> operations = resolve(tempDir, "Order", "orders", "Order.a");
+
+        assertEquals(List.of("SELECT"),
+            operations.stream().map(SqlOperation::getType).toList());
+        assertEquals(List.of("orders"), operations.get(0).getTables());
+        assertFalse(operations.stream().flatMap(operation -> operation.getTables().stream())
+            .anyMatch("super"::equals));
     }
 
     private List<SqlOperation> resolve(Path tempDir, String entityName, String tableName,

@@ -489,6 +489,11 @@ public class SqlQueryCollector {
             Expression scope = call.getScope().get();
             if (scope instanceof ThisExpr || scope instanceof SuperExpr) return false;
 
+            if (scope instanceof MethodCallExpr contextCall
+                && isPersistenceContextMethod(contextCall, cls)) {
+                return true;
+            }
+
             String scopeName = null;
             if (scope instanceof NameExpr nameExpr) {
                 scopeName = nameExpr.getNameAsString();
@@ -502,15 +507,29 @@ public class SqlQueryCollector {
             String resolvedScopeName = scopeName;
             boolean localEntityManager = method.findAll(VariableDeclarator.class).stream()
                 .filter(variable -> variable.getNameAsString().equals(resolvedScopeName))
-                .anyMatch(variable ->
-                    ParseUtils.simpleErasedTypeName(variable.getType()).equals("EntityManager"));
+                .anyMatch(variable -> isPersistenceContextType(variable.getType()));
             if (localEntityManager) return true;
 
             return cls.getFields().stream()
                 .flatMap(field -> field.getVariables().stream())
                 .filter(variable -> variable.getNameAsString().equals(resolvedScopeName))
-                .anyMatch(variable ->
-                    ParseUtils.simpleErasedTypeName(variable.getType()).equals("EntityManager"));
+                .anyMatch(variable -> isPersistenceContextType(variable.getType()));
+        }
+
+        private boolean isPersistenceContextMethod(MethodCallExpr call,
+                                                   ClassOrInterfaceDeclaration cls) {
+            String methodName = call.getNameAsString();
+            if (Set.of("getSession", "getCurrentSession", "currentSession",
+                "getEntityManager", "entityManager").contains(methodName)) {
+                return true;
+            }
+            return cls.getMethodsByName(methodName).stream()
+                .anyMatch(method -> isPersistenceContextType(method.getType()));
+        }
+
+        private boolean isPersistenceContextType(Type type) {
+            String simpleType = ParseUtils.simpleErasedTypeName(type);
+            return simpleType.equals("EntityManager") || simpleType.equals("Session");
         }
 
         // -----------------------------------------------------------------

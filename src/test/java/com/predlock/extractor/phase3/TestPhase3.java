@@ -1,10 +1,8 @@
 package com.predlock.extractor.phase3;
 
-import com.predlock.extractor.model.EntityModel;
-import com.predlock.extractor.model.SqlOperation;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -12,7 +10,11 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
-import static org.junit.jupiter.api.Assertions.*;
+import com.predlock.extractor.model.EntityModel;
+import com.predlock.extractor.model.SqlOperation;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class TestPhase3 {
 
@@ -153,6 +155,76 @@ class TestPhase3 {
         SqlOperation op = result.get("OrderService.findNewOrders()").get(0);
         assertEquals("SELECT", op.getType());
         assertTrue(op.getTables().contains("orders"));
+    }
+
+    @Test
+    void testSessionLocalLifecycleCall(@TempDir Path tempDir) throws IOException {
+        String code = """
+                import org.hibernate.Session;
+                import org.springframework.stereotype.Service;
+                @Service
+                public class OrderService {
+                    public void persist(Order order) {
+                        Session session = null;
+                        session.persist(order);
+                    }
+                }
+                """;
+        Files.writeString(tempDir.resolve("OrderService.java"), code);
+
+        Map<String, List<SqlOperation>> result = collector.collect(tempDir.toString(), entityModel);
+
+        SqlOperation op = result.get("OrderService.persist(Order)").get(0);
+        assertEquals("INSERT", op.getType());
+        assertTrue(op.getTables().contains("orders"));
+    }
+
+    @Test
+    void testGetSessionLifecycleCall(@TempDir Path tempDir) throws IOException {
+        String code = """
+                import org.hibernate.Session;
+                import org.springframework.stereotype.Service;
+                @Service
+                public class OrderService {
+                    private Session getSession() { return null; }
+
+                    public void save(Order order) {
+                        getSession().persist(order);
+                    }
+                }
+                """;
+        Files.writeString(tempDir.resolve("OrderService.java"), code);
+
+        Map<String, List<SqlOperation>> result = collector.collect(tempDir.toString(), entityModel);
+
+        SqlOperation op = result.get("OrderService.save(Order)").get(0);
+        assertEquals("INSERT", op.getType());
+        assertTrue(op.getTables().contains("orders"));
+    }
+
+    @Test
+    void testUnqualifiedThisAndSuperLifecycleNamesAreNotClassified(@TempDir Path tempDir)
+        throws IOException {
+        String code = """
+                import org.springframework.stereotype.Service;
+                @Service
+                public class OrderService extends BaseService {
+                    public void process(Order order) {
+                        persist(order);
+                        this.persist(order);
+                        super.persist(order);
+                    }
+                    public void persist(Order order) {}
+                }
+                class BaseService {
+                    public void persist(Order order) {}
+                }
+                """;
+        Files.writeString(tempDir.resolve("OrderService.java"), code);
+
+        Map<String, List<SqlOperation>> result = collector.collect(tempDir.toString(), entityModel);
+
+        assertTrue(result.isEmpty());
     }
 
     @Test
